@@ -7,8 +7,10 @@ __pycache__/
 # Environment variables
 .env
 
-# Service account keys (Sensitive)
-*.json
+# Service account keys and local device configuration (Sensitive)
+**/serviceAccountKey.json
+*-firebase-adminsdk-*.json
+cam bien van tay AI/include/secrets.h
 
 # VS Code
 .vscode/

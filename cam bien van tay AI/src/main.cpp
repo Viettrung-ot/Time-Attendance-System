@@ -1,68 +1,136 @@
 /*************************************************************
-  Project: SmartGuard - Fingerprint Attendance System with AI
-  Author: [Your Name/User]
-  Created: Dec 2025
+  Project: SmartGuard - ESP32 + AS608 fingerprint terminal
+           (yếu tố thứ 2 của hệ thống chấm công 2FA trên Raspberry Pi)
+
+  Môi trường build (platformio.ini):
+    env:local  USE_ERA=0  chỉ ESP32 <-> Raspberry Pi (mặc định, dùng khi demo)
+    env:era    USE_ERA=1  thêm app E-Ra; chỉ gửi TRẠNG THÁI, không gửi ID vân tay
+
+  Giao thức với Pi: face_attendance_system/docs/esp32_protocol.md
+    POST http://<pi>:5000/api/log, ký HMAC-SHA256, chống replay
+    (timestamp NTP + boot id + sequence), gửi lại cùng event_id khi lỗi mạng.
+
+  Đăng ký vân tay (không cần nạp sketch riêng):
+    - Serial Monitor (115200): gõ "enroll" (ID trống đầu tiên) hoặc
+      "enroll 5" / "5" (ID cụ thể); "help" để xem lệnh khác.
+    - Không cần laptop: giữ nút BOOT (GPIO0) 3 giây -> tự chọn ID trống.
+    Mẫu vân tay lưu trong flash của AS608, nạp lại firmware không bị mất.
  *************************************************************/
 
-// --- CONFIGURATION ---
-#define ERA_DEBUG // Enable debug console
-
-// WiFi Credentials
-const char ssid[] = "TungAnhh";
-const char pass[] = "12346789";
-
-// Server Configuration (Local Node.js Server)
-const char *SERVER_IP = "172.20.10.2"; // <--- CHANGE IP HERE
-const int SERVER_PORT = 3000;
-
-// ERa Platform Config
-#define DEFAULT_MQTT_HOST "mqtt1.eoh.io"
-#define ERA_AUTH_TOKEN "6270d904-0269-46fe-99fa-247da114aa74"
-
-// Hardware Pins
-#define FINGERPRINT_RX_PIN 16
-#define FINGERPRINT_TX_PIN 17
-
-// Fingerprint Settings
-#define CONFIDENCE_THRESHOLD 60 // Minimum confidence to accept
-#define MAX_RETRY_ATTEMPTS 3    // Max retries per scan
-#define RETRY_DELAY 100         // ms delay between retries
-
-// --- LIBRARIES ---
 #include <Arduino.h>
+#include "secrets.h"
+
+#ifndef USE_ERA
+#define USE_ERA 0
+#endif
+
+#if USE_ERA
+#ifndef ERA_AUTH_TOKEN
+#error "env:era cần ERA_AUTH_TOKEN trong secrets.h"
+#endif
+#define ERA_DEBUG
+#define DEFAULT_MQTT_HOST "mqtt1.eoh.io"
 #include <ERa.hpp>
+#else
+#include <WiFi.h>
+#endif
+
+#include <ESPmDNS.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <time.h>
+#include <esp_system.h>
+#if __has_include(<esp_random.h>)
+#include <esp_random.h>
+#endif
+#include "mbedtls/md.h"
 #include <Adafruit_Fingerprint.h>
 #include <LiquidCrystal_I2C.h>
 
-// --- OBJECTS ---
+// --- CẤU HÌNH TỪ secrets.h ---
+#if !defined(DEVICE_ID) || !defined(DEVICE_SECRET)
+#error "secrets.h thiếu DEVICE_ID / DEVICE_SECRET (xem include/secrets.example.h)"
+#endif
+#ifndef PI_FALLBACK_IP
+#error "secrets.h thiếu PI_FALLBACK_IP (xem include/secrets.example.h)"
+#endif
+#ifndef PI_HOSTNAME
+#define PI_HOSTNAME "trungpi4"
+#endif
+#ifndef PI_PORT
+#define PI_PORT 5000
+#endif
+#ifndef TZ_INFO
+#define TZ_INFO "ICT-7" // Việt Nam, UTC+7
+#endif
+#ifndef NTP_SERVER_1
+#define NTP_SERVER_1 "pool.ntp.org"
+#endif
+#ifndef NTP_SERVER_2
+#define NTP_SERVER_2 "time.google.com"
+#endif
+#define NTP_SERVER_3 PI_FALLBACK_IP // Pi làm NTP server khi không có internet
+
+static_assert(sizeof(DEVICE_SECRET) - 1 >= 32,
+              "DEVICE_SECRET quá ngắn: dán chuỗi 64 ký tự hex từ esp32_simulator.py init");
+
+const char ssid[] = WIFI_SSID;
+const char pass[] = WIFI_PASSWORD;
+
+// --- PHẦN CỨNG ---
+#define FINGERPRINT_RX_PIN 16
+#define FINGERPRINT_TX_PIN 17
+#define ENROLL_BUTTON_PIN 0 // nút BOOT trên board DOIT devkit
+
+// --- THÔNG SỐ ---
+#define CONFIDENCE_THRESHOLD 60     // độ tin cậy tối thiểu của AS608
+#define MAX_RETRY_ATTEMPTS 3        // số lần thử đọc lại khi quét
+#define RETRY_DELAY_MS 100
+#define MAX_FINGER_ID 127           // server chấp nhận ID 0..127 (0 = không khớp)
+#define FINGER_POLL_MS 200
+#define SAME_ID_COOLDOWN_MS 2000
+#define HTTP_ATTEMPTS 3             // gửi lại cùng event_id khi lỗi mạng
+#define HTTP_TIMEOUT_MS 3000
+#define MDNS_TIMEOUT_MS 1500
+#define WIFI_RETRY_MS 10000
+#define ENROLL_HOLD_MS 3000
+#define ENROLL_STEP_TIMEOUT_MS 15000
+#define IDLE_SCREEN_MS 4000
+#define MIN_VALID_EPOCH 1700000000L // trước thời điểm này = chưa đồng bộ NTP
+
+// --- ĐỐI TƯỢNG ---
 LiquidCrystal_I2C lcd(0x27, 16, 2);
-HardwareSerial mySerial(1);
+HardwareSerial mySerial(2);
 Adafruit_Fingerprint finger = Adafruit_Fingerprint(&mySerial);
+#if USE_ERA
 WiFiClient mbTcpClient;
-
-// --- VARIABLES ---
-// LCD Control
-unsigned long lastLCDUpdate = 0;
-int currentDisplayState = 0;
-String currentMessage1 = "";
-String currentMessage2 = "";
-
-// Time Control
-#if defined(ERA_AUTOMATION)
-#include <Automation/ERaSmart.hpp>
-#include <Time/ERaEspTime.hpp>
-ERaEspTime syncTime;
-TimeElement_t ntpTime;
-ERaSmart smart(ERa, syncTime);
 #endif
 
-// Logic Control
-static uint16_t lastValidatedID = 0;
-static unsigned long lastValidationTime = 0;
-static bool authenticationInProgress = false;
-static bool isSendingData = false;
+// --- TRẠNG THÁI ---
+char bootId[37];
+uint32_t sequenceCounter = 0;
+uint32_t scanCounter = 0;
 
-// --- ID AUTH STRUCTURE ---
+IPAddress piAddress;
+bool piAddressFromMdns = false;
+bool piAddressKnown = false;
+
+bool wifiWasConnected = false;
+unsigned long lastWifiAttempt = 0;
+
+unsigned long lcdHoldUntil = 0;
+unsigned long lastIdleScreen = 0;
+uint8_t idleScreenIndex = 0;
+
+unsigned long lastFingerPoll = 0;
+uint16_t lastSentId = 0xFFFF;
+unsigned long lastSentAt = 0;
+
+unsigned long buttonPressedAt = 0;
+bool buttonFired = false;
+
+String serialLine;
+
 struct FingerprintAuth
 {
   uint16_t id;
@@ -70,275 +138,775 @@ struct FingerprintAuth
   bool isValid;
 };
 
-// --- HELPER FUNCTIONS ---
-
-// Display message on LCD (Clears screen)
-void displayLCDMessage(String line1, String line2, unsigned long displayTime = 2000)
+struct PiResult
 {
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(line1);
-  lcd.setCursor(0, 1);
-  lcd.print(line2);
-  lastLCDUpdate = millis();
-}
+  int httpCode;     // <= 0: lỗi mạng
+  String status;    // trường "status" của /api/log
+  String name;
+  String reason;    // lý do khi 401
+  bool idempotent;  // X-Idempotent-Replay: true
+};
 
-// Display System Status
-void displaySystemStatus()
+// ===================== LCD =====================
+
+String asciiOnly(const String &text)
 {
-  String wifiStatus = WiFi.isConnected() ? "WiFi: OK" : "WiFi: ERR";
-  String eraStatus = ERa.connected() ? "ERa: OK" : "ERa: ERR";
-  displayLCDMessage("System Status", wifiStatus + " " + eraStatus, 2000);
-}
-
-// Display Sensor Info
-void displayFingerprintInfo()
-{
-  String line1 = "Templates: " + String(finger.templateCount);
-  String line2 = "Threshold: " + String(CONFIDENCE_THRESHOLD);
-  displayLCDMessage(line1, line2, 2000);
-}
-
-// Send Data to Node.js Server
-// Send Data to Node.js Server
-void sendToLocalServer(int id, const char *time, const char *date)
-{
-  displayLCDMessage("Data Sync...", "To Web Server", 1500);
-
-  WiFiClient client;
-  String payload = "{\"time\":\"" + String(time) + "\",\"id\":\"" + String(id) + "\",\"date\":\"" + String(date) + "\"}";
-
-  Serial.printf("[HTTP] Connecting to server: %s:%d\n", SERVER_IP, SERVER_PORT);
-
-  if (client.connect(SERVER_IP, SERVER_PORT))
+  String out;
+  for (size_t i = 0; i < text.length(); i++)
   {
-    Serial.println("[HTTP] Connected!");
-    client.println("POST /api/log HTTP/1.1");
-    client.print("Host: "); client.println(SERVER_IP);
-    client.println("Content-Type: application/json");
-    client.print("Content-Length: "); client.println(payload.length());
-    client.println();
-    client.println(payload);
+    char c = text[i];
+    if (c >= 32 && c <= 126)
+      out += c;
+  }
+  return out;
+}
 
-    // Wait for response
-    unsigned long timeout = millis();
-    while (client.connected() && !client.available()) {
-        if (millis() - timeout > 3000) {
-            client.stop();
-            return;
-        }
-        delay(10);
-    }
+void lcdLine(uint8_t row, const String &text)
+{
+  String t = asciiOnly(text);
+  if (t.length() > 16)
+    t = t.substring(0, 16);
+  while (t.length() < 16)
+    t += ' ';
+  lcd.setCursor(0, row);
+  lcd.print(t);
+}
 
-    // Read Response for Name
-    String responseName = "";
-    bool headersEnded = false;
-    
-    while(client.available()) {
-        String line = client.readStringUntil('\n');
-        if (line == "\r") { headersEnded = true; continue; } // Header separator
-        
-        if (headersEnded) {
-            // Parse simple JSON: {"message":"Success","name":"Tên Người"}
-            int nameIdx = line.indexOf("\"name\":\"");
-            if (nameIdx != -1) {
-                int start = nameIdx + 8;
-                int end = line.indexOf("\"", start);
-                if (end != -1) responseName = line.substring(start, end);
-            }
-        }
-    }
+// holdMs = thời gian giữ thông báo trước khi màn hình chờ hiện lại
+void lcdShow(const String &line1, const String &line2, unsigned long holdMs = 3000)
+{
+  lcdLine(0, line1);
+  lcdLine(1, line2);
+  lcdHoldUntil = millis() + holdMs;
+  lastIdleScreen = millis();
+}
 
-    Serial.println("[HTTP] Response Name: " + responseName);
+// ===================== NỀN (WiFi / ERa) =====================
 
-    if (responseName == "No Data Found") {
-        displayLCDMessage("Error:", "No Data Found", 3000);
-    } else if (responseName.length() > 0) {
-        displayLCDMessage("Successful", "", 3000);
-    } else {
-        displayLCDMessage("Synced!", "Web Updated", 2000);
-    }
+void serviceBackground()
+{
+#if USE_ERA
+  ERa.run();
+#endif
+}
+
+#if USE_ERA
+ERA_CONNECTED()
+{
+  ERA_LOG(ERA_PSTR("ERa"), ERA_PSTR("Connected!"));
+}
+ERA_DISCONNECTED()
+{
+  ERA_LOG(ERA_PSTR("ERa"), ERA_PSTR("Disconnected!"));
+}
+#endif
+
+void startNetwork()
+{
+#if USE_ERA
+  // ERa tự quản lý kết nối WiFi và tự kết nối lại.
+  ERa.setModbusClient(mbTcpClient);
+  ERa.setScanWiFi(true);
+  ERa.begin(ssid, pass);
+#else
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname("smartguard-esp32");
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid, pass);
+  lastWifiAttempt = millis();
+#endif
+  // Múi giờ chỉ ảnh hưởng chuỗi time/date hiển thị; X-Timestamp luôn là UTC.
+  configTzTime(TZ_INFO, NTP_SERVER_1, NTP_SERVER_2, NTP_SERVER_3);
+}
+
+void maintainNetwork()
+{
+  bool connected = WiFi.isConnected();
+#if !USE_ERA
+  if (!connected && millis() - lastWifiAttempt >= WIFI_RETRY_MS)
+  {
+    Serial.println("[WiFi] Mất kết nối, thử lại...");
+    WiFi.reconnect();
+    lastWifiAttempt = millis();
+  }
+#endif
+  if (connected && !wifiWasConnected)
+  {
+    Serial.printf("[WiFi] Đã kết nối, IP ESP32: %s\n", WiFi.localIP().toString().c_str());
+    MDNS.end();
+    if (!MDNS.begin("smartguard-esp32"))
+      Serial.println("[mDNS] Không khởi động được, sẽ dùng PI_FALLBACK_IP");
+    piAddressKnown = false; // mạng mới: tìm lại địa chỉ Pi
+  }
+  wifiWasConnected = connected;
+}
+
+bool timeValid()
+{
+  return time(nullptr) >= MIN_VALID_EPOCH;
+}
+
+// Tìm Pi qua mDNS (PI_HOSTNAME.local), thất bại thì dùng PI_FALLBACK_IP.
+IPAddress resolvePi(bool forceRefresh)
+{
+  if (piAddressKnown && !forceRefresh)
+    return piAddress;
+
+  char host[64];
+  strncpy(host, PI_HOSTNAME, sizeof(host) - 1);
+  host[sizeof(host) - 1] = '\0';
+  IPAddress found = MDNS.queryHost(host, MDNS_TIMEOUT_MS);
+
+  if (found != IPAddress(0, 0, 0, 0))
+  {
+    piAddress = found;
+    piAddressFromMdns = true;
   }
   else
   {
-    Serial.println("[HTTP] Connection failed!");
-    displayLCDMessage("Sync Error", "Check Server", 2000);
+    piAddress.fromString(PI_FALLBACK_IP);
+    piAddressFromMdns = false;
   }
-  client.stop();
+  piAddressKnown = true;
+  Serial.printf("[PI] %s (%s)\n", piAddress.toString().c_str(),
+                piAddressFromMdns ? "mDNS" : "IP du phong");
+  return piAddress;
 }
 
-// Authenticate Fingerprint Logic
-FingerprintAuth authenticateFingerprint()
+String piAddressLabel()
 {
-  Serial.println("[AUTH] Authenticating...");
-  displayLCDMessage("Authenticating", "Please Wait...", 1000);
+  if (!piAddressKnown)
+    return String("Pi ") + PI_FALLBACK_IP;
+  return piAddress.toString();
+}
 
+// ===================== GIAO THỨC HMAC =====================
+
+void makeBootId()
+{
+  uint8_t b[16];
+  esp_fill_random(b, sizeof(b));
+  b[6] = (b[6] & 0x0F) | 0x40; // UUID version 4
+  b[8] = (b[8] & 0x3F) | 0x80; // variant RFC 4122
+  snprintf(bootId, sizeof(bootId),
+           "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+           b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+           b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+}
+
+String hmacSha256Hex(const String &message)
+{
+  uint8_t out[32];
+  mbedtls_md_context_t ctx;
+  mbedtls_md_init(&ctx);
+  mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
+  mbedtls_md_hmac_starts(&ctx, (const uint8_t *)DEVICE_SECRET, strlen(DEVICE_SECRET));
+  mbedtls_md_hmac_update(&ctx, (const uint8_t *)message.c_str(), message.length());
+  mbedtls_md_hmac_finish(&ctx, out);
+  mbedtls_md_free(&ctx);
+  char hex[65];
+  for (int i = 0; i < 32; i++)
+    sprintf(hex + 2 * i, "%02x", out[i]);
+  return String(hex);
+}
+
+// Gửi một lần quét. Lỗi mạng -> gửi lại với CÙNG event_id, sequence mới.
+PiResult sendFingerprintEvent(uint16_t fingerId, uint16_t confidence)
+{
+  PiResult result = {-1, "", "", "", false};
+
+  char eventId[32];
+  snprintf(eventId, sizeof(eventId), "%.8s-%lu", bootId, (unsigned long)++scanCounter);
+
+  for (int attempt = 0; attempt < HTTP_ATTEMPTS; attempt++)
+  {
+    if (!WiFi.isConnected())
+    {
+      result.httpCode = -1;
+      break;
+    }
+    IPAddress ip = resolvePi(attempt > 0);
+
+    time_t now = time(nullptr);
+    struct tm local;
+    localtime_r(&now, &local);
+    char body[192];
+    snprintf(body, sizeof(body),
+             "{\"event_id\":\"%s\",\"id\":%u,\"confidence\":%u,"
+             "\"time\":\"%02d:%02d:%02d\",\"date\":\"%04d-%02d-%02d\"}",
+             eventId, fingerId, confidence,
+             local.tm_hour, local.tm_min, local.tm_sec,
+             local.tm_year + 1900, local.tm_mon + 1, local.tm_mday);
+
+    String ts = String((unsigned long)now);
+    String seq = String((unsigned long)++sequenceCounter); // số mới cho mỗi lần gửi
+    String toSign = String(DEVICE_ID) + "\n" + ts + "\n" + seq + "\n" + bootId + "\n" + body;
+
+    WiFiClient client;
+    HTTPClient http;
+    http.setConnectTimeout(HTTP_TIMEOUT_MS);
+    http.setTimeout(HTTP_TIMEOUT_MS);
+    if (!http.begin(client, ip.toString(), PI_PORT, "/api/log"))
+    {
+      result.httpCode = -1;
+      continue;
+    }
+    const char *wantedHeaders[] = {"X-Idempotent-Replay"};
+    http.collectHeaders(wantedHeaders, 1);
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-Device-ID", DEVICE_ID);
+    http.addHeader("X-Timestamp", ts);
+    http.addHeader("X-Sequence", seq);
+    http.addHeader("X-Boot-ID", bootId);
+    http.addHeader("X-Signature", hmacSha256Hex(toSign));
+
+    Serial.printf("[HTTP] POST %s:%d seq=%s event=%s id=%u\n",
+                  ip.toString().c_str(), PI_PORT, seq.c_str(), eventId, fingerId);
+    int code = http.POST((uint8_t *)body, strlen(body));
+    result.httpCode = code;
+
+    if (code > 0) // server đã trả lời: không gửi lại
+    {
+      String response = http.getString();
+      result.idempotent = http.header("X-Idempotent-Replay") == "true";
+      http.end();
+      Serial.printf("[HTTP] %d %s%s\n", code, response.c_str(),
+                    result.idempotent ? " (idempotent replay)" : "");
+
+      JsonDocument doc;
+      if (deserializeJson(doc, response) == DeserializationError::Ok)
+      {
+        result.status = (const char *)(doc["status"] | "");
+        result.name = (const char *)(doc["name"] | "");
+        result.reason = (const char *)(doc["reason"] | "");
+      }
+      return result;
+    }
+
+    Serial.printf("[HTTP] Lỗi mạng (%s), thử lại %d/%d\n",
+                  HTTPClient::errorToString(code).c_str(), attempt + 1, HTTP_ATTEMPTS);
+    http.end();
+    delay(300);
+    serviceBackground();
+  }
+  return result;
+}
+
+void showPiResult(const PiResult &r)
+{
+  if (r.httpCode <= 0)
+  {
+    lcdShow("Loi ket noi Pi", piAddressLabel(), 4000);
+    return;
+  }
+  if (r.httpCode == 401)
+  {
+    if (r.reason == "timestamp_out_of_window")
+      lcdShow("Loi xac thuc", "Lech gio NTP", 4000);
+    else if (r.reason == "bad_signature" || r.reason == "unknown_device")
+      lcdShow("Loi xac thuc", "Sai ID/secret", 4000);
+    else
+      lcdShow("Loi xac thuc", r.reason, 4000);
+    return;
+  }
+  if (r.httpCode == 503)
+  {
+    lcdShow("Pi chua cau hinh", "device secret", 4000);
+    return;
+  }
+  if (r.httpCode != 200)
+  {
+    lcdShow("Loi server", "HTTP " + String(r.httpCode), 4000);
+    return;
+  }
+
+  const String &s = r.status;
+  if (s == "attendance_recorded")
+    lcdShow("Diem danh OK", r.name, 4000);
+  else if (s == "attendance_already_recorded")
+    lcdShow("Da diem danh", r.name, 3000);
+  else if (s == "face_not_ready")
+    lcdShow("Nhin vao camera", "roi quet lai", 3000);
+  else if (s == "liveness_not_passed")
+    lcdShow("Chop mat truoc", "roi quet lai", 3000);
+  else if (s == "face_mismatch")
+    lcdShow("Mat khong khop", "Tu choi", 3000);
+  else if (s == "face_unknown")
+    lcdShow("Mat chua dang ky", "Tu choi", 3000);
+  else if (s == "fingerprint_no_match")
+    lcdShow("Van tay", "khong khop", 3000);
+  else if (s == "unknown_fingerprint_id")
+    lcdShow("Van tay chua gan", "nguoi tren Pi", 3000);
+  else
+    lcdShow("Ket qua:", s, 3000);
+}
+
+void publishStatusToEra(const PiResult &r)
+{
+#if USE_ERA
+  // Chỉ gửi trạng thái, không gửi ID vân tay lên cloud.
+  String label = r.httpCode == 200 ? r.status : String("error_") + String(r.httpCode);
+  ERa.virtualWrite(V0, label.c_str());
+#else
+  (void)r;
+#endif
+}
+
+// ===================== VÂN TAY: KIỂM TRA =====================
+
+FingerprintAuth authenticateFingerprint(uint8_t initialImageStatus)
+{
   FingerprintAuth result = {0, 0, false};
+  uint8_t p = initialImageStatus;
 
   for (int attempt = 1; attempt <= MAX_RETRY_ATTEMPTS; attempt++)
   {
-    uint8_t p = finger.getImage();
-    if (p != FINGERPRINT_OK) {
-        if (attempt < MAX_RETRY_ATTEMPTS) { delay(RETRY_DELAY); continue; }
-        return result; 
+    if (attempt > 1)
+    {
+      delay(RETRY_DELAY_MS);
+      p = finger.getImage();
     }
-
-    p = finger.image2Tz();
-    if (p != FINGERPRINT_OK) {
-        if (attempt < MAX_RETRY_ATTEMPTS) { delay(RETRY_DELAY); continue; }
-        return result;
-    }
+    if (p != FINGERPRINT_OK)
+      continue;
+    if (finger.image2Tz() != FINGERPRINT_OK)
+      continue;
 
     p = finger.fingerFastSearch();
     if (p == FINGERPRINT_OK)
     {
+      Serial.printf("[AUTH] Khớp ID %d, confidence %d\n", finger.fingerID, finger.confidence);
       if (finger.confidence >= CONFIDENCE_THRESHOLD)
       {
         result.id = finger.fingerID;
         result.confidence = finger.confidence;
         result.isValid = true;
-        displayLCDMessage("Auth Success!", "ID: " + String(result.id), 2000);
         return result;
       }
+      Serial.printf("[AUTH] Bỏ qua: confidence %d < %d\n", finger.confidence, CONFIDENCE_THRESHOLD);
+    }
+    else
+    {
+      Serial.println("[AUTH] Không tìm thấy trong bộ nhớ AS608");
     }
   }
-  
-  displayLCDMessage("Not Found", "Try Again", 2000);
   return result;
 }
 
-// Handle Valid Fingerprint
-void handleAuthenticatedFingerprint(FingerprintAuth auth)
+bool waitFingerRemoved(unsigned long timeoutMs)
 {
-  // Anti-spam cooldown (2 seconds same ID)
-  if (auth.id == lastValidatedID && (millis() - lastValidationTime) < 2000)
+  unsigned long start = millis();
+  while (millis() - start < timeoutMs)
   {
-    displayLCDMessage("Duplicate Scan", "Please Wait", 2000);
+    if (finger.getImage() == FINGERPRINT_NOFINGER)
+      return true;
+    delay(50);
+    serviceBackground();
+  }
+  return false;
+}
+
+void checkFingerprint()
+{
+  uint8_t p = finger.getImage();
+  if (p != FINGERPRINT_OK)
+    return; // không có ngón tay hoặc ảnh lỗi
+
+  Serial.println("[DETECT] Có ngón tay");
+  lcdShow("Dang xac thuc", "Giu yen ngon tay", 10000);
+
+  FingerprintAuth auth = authenticateFingerprint(p);
+  uint16_t id = auth.isValid ? auth.id : 0; // 0 = không khớp
+  uint16_t confidence = auth.isValid ? auth.confidence : 0;
+
+  if (id == lastSentId && millis() - lastSentAt < SAME_ID_COOLDOWN_MS)
+  {
+    lcdShow("Vua quet xong", "Vui long cho", 2000);
+    waitFingerRemoved(3000);
+    return;
+  }
+  if (!timeValid())
+  {
+    // Không có giờ đúng thì chữ ký sẽ bị Pi từ chối (lệch > 30 s).
+    lcdShow("Chua dong bo gio", "Kiem tra NTP", 3000);
+    waitFingerRemoved(3000);
+    return;
+  }
+  if (!WiFi.isConnected())
+  {
+    lcdShow("Mat WiFi", "Dang ket noi lai", 3000);
+    waitFingerRemoved(3000);
     return;
   }
 
-  isSendingData = true;
+  lcdShow(auth.isValid ? String("Van tay ID ") + String(id) : String("Van tay la"),
+          "Dang gui Pi...", 10000);
+  PiResult result = sendFingerprintEvent(id, confidence);
+  showPiResult(result);
+  publishStatusToEra(result);
 
-  // Get Time
-  syncTime.getTime(ntpTime);
-  char timeStr[12];
-  sprintf(timeStr, "%02d:%02d:%02d", ntpTime.hour, ntpTime.minute, ntpTime.second);
-  char dateStr[12];
-  sprintf(dateStr, "%02d/%02d/%04d", ntpTime.day, ntpTime.month, ntpTime.year + 1970);
-
-  // Send Data
-  sendToLocalServer(auth.id, timeStr, dateStr);
-
-  // ERa Virtual Write
-  String idString = "ID" + String(auth.id);
-  ERa.virtualWrite(V0, idString.c_str());
-
-  lastValidatedID = auth.id;
-  lastValidationTime = millis();
-  isSendingData = false;
+  lastSentId = id;
+  lastSentAt = millis();
+  waitFingerRemoved(3000); // tránh gửi lặp khi ngón tay vẫn đặt trên cảm biến
 }
 
-// Connection Callbacks
-ERA_CONNECTED() {
-  ERA_LOG(ERA_PSTR("ERa"), ERA_PSTR("Connected!"));
-  displayLCDMessage("ERa Platform", "Connected!", 3000);
-}
-ERA_DISCONNECTED() {
-  ERA_LOG(ERA_PSTR("ERa"), ERA_PSTR("Disconnected!"));
-}
+// ===================== VÂN TAY: ĐĂNG KÝ =====================
 
-// Main Timer Loop (0.5s)
-void timerEvent()
+bool waitForFingerImage(unsigned long timeoutMs)
 {
-  if (authenticationInProgress || isSendingData) return;
-
-  // Check fingerprint sensor
-  uint8_t p = finger.getImage();
-  if (p == FINGERPRINT_NOFINGER) return;
-
-  Serial.println("[DETECT] Finger detected!");
-  authenticationInProgress = true;
-  
-  FingerprintAuth result = authenticateFingerprint();
-  
-  if (result.isValid) {
-    handleAuthenticatedFingerprint(result);
-  } else {
-    // Finger scanned but NOT found -> Send "No Data Found" (ID 0)
-    Serial.println("[AUTH] Failed. Sending 'No Data Found'...");
-    
-    // Get Time
-    syncTime.getTime(ntpTime);
-    char timeStr[12];
-    sprintf(timeStr, "%02d:%02d:%02d", ntpTime.hour, ntpTime.minute, ntpTime.second);
-    char dateStr[12];
-    sprintf(dateStr, "%02d/%02d/%04d", ntpTime.day, ntpTime.month, ntpTime.year + 1970);
-
-    // Send ID 0
-    sendToLocalServer(0, timeStr, dateStr);
-    
-    // Cooldown to prevent spamming failure logs
-    delay(2000); 
-  }
-  
-  authenticationInProgress = false;
-}
-
-// Idle Display Cycle
-void cycleLCDDisplay()
-{
-  if (millis() - lastLCDUpdate > 5000 && !authenticationInProgress && !isSendingData)
+  unsigned long start = millis();
+  while (millis() - start < timeoutMs)
   {
-    switch (currentDisplayState)
+    if (finger.getImage() == FINGERPRINT_OK)
+      return true;
+    delay(50);
+    serviceBackground();
+  }
+  return false;
+}
+
+// Trả về true nếu ô id đã có mẫu; *error = true nếu lỗi giao tiếp.
+bool slotOccupied(uint16_t id, bool *error)
+{
+  uint8_t p = finger.loadModel(id);
+  *error = (p == FINGERPRINT_PACKETRECIEVEERR);
+  return p == FINGERPRINT_OK;
+}
+
+// ID trống đầu tiên trong 1..MAX_FINGER_ID, 0 nếu hết chỗ hoặc lỗi.
+uint16_t findFreeId()
+{
+  for (uint16_t id = 1; id <= MAX_FINGER_ID; id++)
+  {
+    bool error = false;
+    bool used = slotOccupied(id, &error);
+    if (error)
+      return 0; // không chắc ô có trống không -> không ghi đè
+    if (!used)
+      return id;
+  }
+  return 0;
+}
+
+bool enrollFail(const String &reason)
+{
+  Serial.println("[ENROLL] Thất bại: " + reason);
+  lcdShow("Dang ky loi", reason, 4000);
+  waitFingerRemoved(3000);
+  return false;
+}
+
+// requestedId = 0 -> tự chọn ID trống đầu tiên.
+bool enrollFingerprint(uint16_t requestedId)
+{
+  uint16_t id = requestedId;
+  if (id == 0)
+  {
+    lcdShow("Dang ky", "Tim ID trong...", 10000);
+    id = findFreeId();
+    if (id == 0)
+      return enrollFail("Het ID / loi AS608");
+  }
+  else
+  {
+    if (id > MAX_FINGER_ID)
+      return enrollFail("ID 1.." + String(MAX_FINGER_ID));
+    bool error = false;
+    if (slotOccupied(id, &error))
     {
-    case 0: displayLCDMessage("System Ready", "Scan Finger", 4000); break;
-    case 1: displaySystemStatus(); break;
-    case 2: displayFingerprintInfo(); break;
-    case 3: 
-      syncTime.getTime(ntpTime);
-      char timeStr[9]; sprintf(timeStr, "%02d:%02d:%02d", ntpTime.hour, ntpTime.minute, ntpTime.second);
-      displayLCDMessage(String(timeStr), "SmartGuard AI", 4000);
+      Serial.printf("[ENROLL] ID %u đã có mẫu. Xóa trước bằng lệnh: delete %u\n", id, id);
+      return enrollFail("ID " + String(id) + " da co mau");
+    }
+    if (error)
+      return enrollFail("Loi giao tiep");
+  }
+
+  Serial.printf("[ENROLL] Đăng ký ID %u: đặt ngón tay lên cảm biến\n", id);
+  lcdShow("Dang ky ID " + String(id), "Dat ngon tay", ENROLL_STEP_TIMEOUT_MS);
+  if (!waitForFingerImage(ENROLL_STEP_TIMEOUT_MS))
+    return enrollFail("Het thoi gian");
+  if (finger.image2Tz(1) != FINGERPRINT_OK)
+    return enrollFail("Anh mo, thu lai");
+
+  // Không cho một ngón tay chiếm 2 ID.
+  if (finger.fingerFastSearch() == FINGERPRINT_OK)
+    return enrollFail("Da co: ID " + String(finger.fingerID));
+
+  Serial.println("[ENROLL] Nhấc tay ra");
+  lcdShow("Nhac tay ra", "", ENROLL_STEP_TIMEOUT_MS);
+  waitFingerRemoved(ENROLL_STEP_TIMEOUT_MS);
+  delay(500);
+
+  Serial.println("[ENROLL] Đặt lại cùng ngón tay");
+  lcdShow("Dat lai lan 2", "cung ngon tay", ENROLL_STEP_TIMEOUT_MS);
+  if (!waitForFingerImage(ENROLL_STEP_TIMEOUT_MS))
+    return enrollFail("Het thoi gian");
+  if (finger.image2Tz(2) != FINGERPRINT_OK)
+    return enrollFail("Anh mo, thu lai");
+
+  uint8_t p = finger.createModel();
+  if (p == FINGERPRINT_ENROLLMISMATCH)
+    return enrollFail("2 lan khong khop");
+  if (p != FINGERPRINT_OK)
+    return enrollFail("Loi tao mau");
+  if (finger.storeModel(id) != FINGERPRINT_OK)
+    return enrollFail("Loi luu flash");
+
+  finger.getTemplateCount();
+  Serial.printf("[ENROLL] Đã lưu ID %u (tổng %u mẫu).\n", id, finger.templateCount);
+  Serial.printf("[ENROLL] Nhớ gán ID %u cho người trên Pi (FINGERPRINT_PERSON_MAP).\n", id);
+  lcdShow("Luu OK: ID " + String(id), "Gan nguoi tren Pi", 5000);
+  waitFingerRemoved(5000);
+  return true;
+}
+
+void listTemplates()
+{
+  Serial.print("[LIST] ID đã có mẫu:");
+  int count = 0;
+  for (uint16_t id = 1; id <= MAX_FINGER_ID; id++)
+  {
+    bool error = false;
+    if (slotOccupied(id, &error))
+    {
+      Serial.printf(" %u", id);
+      count++;
+    }
+    if (error)
+    {
+      Serial.printf(" (lỗi giao tiếp tại ID %u)", id);
       break;
     }
-    currentDisplayState = (currentDisplayState + 1) % 4;
+  }
+  Serial.printf("\n[LIST] Tổng: %d\n", count);
+}
+
+// ===================== LỆNH SERIAL / NÚT BOOT =====================
+
+void printHelp()
+{
+  Serial.println("Lệnh Serial (115200, kết thúc bằng Enter):");
+  Serial.println("  enroll        đăng ký vào ID trống đầu tiên");
+  Serial.println("  enroll <id>   đăng ký vào ID cụ thể (1..127); gõ mỗi số <id> cũng được");
+  Serial.println("  delete <id>   xóa mẫu vân tay");
+  Serial.println("  list          liệt kê ID đã có mẫu");
+  Serial.println("  status        WiFi / Pi / NTP / boot id");
+  Serial.println("Không có laptop: giữ nút BOOT 3 giây để đăng ký vào ID trống.");
+}
+
+void printStatus()
+{
+  time_t now = time(nullptr);
+  struct tm local;
+  localtime_r(&now, &local);
+  char clock[32];
+  strftime(clock, sizeof(clock), "%Y-%m-%d %H:%M:%S", &local);
+  Serial.printf("WiFi: %s  IP ESP32: %s  RSSI: %d\n",
+                WiFi.isConnected() ? "OK" : "MAT", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+  Serial.printf("Pi: %s (%s), port %d\n", piAddressLabel().c_str(),
+                piAddressKnown ? (piAddressFromMdns ? "mDNS" : "IP du phong") : "chua tim", PI_PORT);
+  Serial.printf("Gio: %s (%s)\n", clock, timeValid() ? "da dong bo" : "CHUA dong bo NTP");
+  Serial.printf("Device: %s  boot: %s  sequence: %lu\n", DEVICE_ID, bootId, (unsigned long)sequenceCounter);
+  Serial.printf("AS608: %u mau  ERa: %s\n", finger.templateCount, USE_ERA ? "bat" : "tat");
+}
+
+bool isNumber(const String &s)
+{
+  if (s.length() == 0)
+    return false;
+  for (size_t i = 0; i < s.length(); i++)
+    if (!isDigit(s[i]))
+      return false;
+  return true;
+}
+
+void handleSerialCommand(String line)
+{
+  line.trim();
+  if (line.length() == 0)
+    return;
+  int space = line.indexOf(' ');
+  String cmd = space < 0 ? line : line.substring(0, space);
+  String arg = space < 0 ? "" : line.substring(space + 1);
+  cmd.toLowerCase();
+  arg.trim();
+
+  if (isNumber(cmd)) // tương thích sketch Enroll_Finger cũ: gõ số ID
+  {
+    arg = cmd;
+    cmd = "enroll";
+  }
+
+  if (cmd == "enroll" || cmd == "e")
+  {
+    if (arg.length() > 0 && (!isNumber(arg) || arg.toInt() < 1 || arg.toInt() > MAX_FINGER_ID))
+    {
+      Serial.println("ID phải trong khoảng 1..127");
+      return;
+    }
+    enrollFingerprint(arg.length() > 0 ? (uint16_t)arg.toInt() : 0);
+  }
+  else if (cmd == "delete" || cmd == "del")
+  {
+    if (!isNumber(arg) || arg.toInt() < 1 || arg.toInt() > MAX_FINGER_ID)
+    {
+      Serial.println("Cú pháp: delete <id>  (1..127)");
+      return;
+    }
+    uint16_t id = arg.toInt();
+    if (finger.deleteModel(id) == FINGERPRINT_OK)
+    {
+      finger.getTemplateCount();
+      Serial.printf("[DELETE] Đã xóa ID %u. Nhớ bỏ ID này khỏi FINGERPRINT_PERSON_MAP trên Pi.\n", id);
+      lcdShow("Da xoa ID " + String(id), "", 3000);
+    }
+    else
+    {
+      Serial.printf("[DELETE] Không xóa được ID %u\n", id);
+    }
+  }
+  else if (cmd == "list")
+    listTemplates();
+  else if (cmd == "status")
+    printStatus();
+  else
+    printHelp();
+}
+
+void pollSerial()
+{
+  while (Serial.available())
+  {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r')
+    {
+      if (serialLine.length() > 0)
+      {
+        String line = serialLine;
+        serialLine = "";
+        handleSerialCommand(line);
+      }
+    }
+    else if (serialLine.length() < 64)
+    {
+      serialLine += c;
+    }
   }
 }
 
-// --- SETUP ---
+void checkEnrollButton()
+{
+  bool pressed = digitalRead(ENROLL_BUTTON_PIN) == LOW;
+  if (!pressed)
+  {
+    buttonPressedAt = 0;
+    buttonFired = false;
+    return;
+  }
+  if (buttonPressedAt == 0)
+  {
+    buttonPressedAt = millis();
+    return;
+  }
+  if (!buttonFired && millis() - buttonPressedAt >= ENROLL_HOLD_MS)
+  {
+    buttonFired = true;
+    Serial.println("[ENROLL] Nút BOOT: đăng ký vào ID trống");
+    enrollFingerprint(0);
+  }
+}
+
+// ===================== MÀN HÌNH CHỜ =====================
+
+void updateIdleLcd()
+{
+  unsigned long now = millis();
+  if (now < lcdHoldUntil || now - lastIdleScreen < IDLE_SCREEN_MS)
+    return;
+  lastIdleScreen = now;
+
+  switch (idleScreenIndex)
+  {
+  case 0:
+    lcdLine(0, "San sang");
+    lcdLine(1, "Quet van tay");
+    break;
+  case 1:
+  {
+    String line1 = String("WiFi ") + (WiFi.isConnected() ? "OK" : "MAT");
+#if USE_ERA
+    line1 += String(" ERa ") + (ERa.connected() ? "OK" : "ERR");
+#endif
+    lcdLine(0, line1);
+    lcdLine(1, piAddressLabel());
+    break;
+  }
+  case 2:
+    lcdLine(0, "Mau: " + String(finger.templateCount));
+    lcdLine(1, "Nguong: " + String(CONFIDENCE_THRESHOLD));
+    break;
+  case 3:
+  {
+    if (timeValid())
+    {
+      time_t t = time(nullptr);
+      struct tm local;
+      localtime_r(&t, &local);
+      char line[17];
+      strftime(line, sizeof(line), "%H:%M  %d/%m/%Y", &local);
+      lcdLine(0, line);
+    }
+    else
+    {
+      lcdLine(0, "Chua dong bo gio");
+    }
+    lcdLine(1, "SmartGuard 2FA");
+    break;
+  }
+  }
+  idleScreenIndex = (idleScreenIndex + 1) % 4;
+}
+
+// ===================== SETUP / LOOP =====================
+
 void setup()
 {
   Serial.begin(115200);
-  
-  // Init LCD
+  pinMode(ENROLL_BUTTON_PIN, INPUT_PULLUP);
+
   lcd.init();
   lcd.backlight();
-  displayLCDMessage("System Starting", "SmartGuard v2.0", 2000);
+  lcdShow("SmartGuard 2FA", USE_ERA ? "Khoi dong (ERa)" : "Khoi dong", 2000);
 
-  // Init ERa & WiFi
-  ERa.setModbusClient(mbTcpClient);
-  ERa.setScanWiFi(true);
-  ERa.begin(ssid, pass);
-  
-  ERa.addInterval(500L, timerEvent);
-  ERa.addInterval(100L, cycleLCDDisplay);
-
-  // Init Fingerprint Sensor
   mySerial.begin(57600, SERIAL_8N1, FINGERPRINT_RX_PIN, FINGERPRINT_TX_PIN);
   finger.begin(57600);
-  
-  if (finger.verifyPassword()) {
-    displayLCDMessage("FP Sensor", "Connected!", 2000);
-  } else {
-    displayLCDMessage("FP Sensor", "ERROR!", 5000);
-    while (1) delay(1);
+  while (!finger.verifyPassword())
+  {
+    Serial.println("[AS608] Không tìm thấy cảm biến, kiểm tra dây RX/TX");
+    lcdShow("Cam bien AS608", "LOI - kiem tra", 2000);
+    delay(2000);
   }
-
   finger.getTemplateCount();
-  Serial.printf("Templates: %d\n", finger.templateCount);
+  Serial.printf("[AS608] OK, %u mẫu\n", finger.templateCount);
+
+  makeBootId();
+  Serial.printf("[BOOT] device=%s boot=%s\n", DEVICE_ID, bootId);
+
+  lcdShow("Ket noi WiFi...", WIFI_SSID, 3000);
+  startNetwork();
+  printHelp();
 }
 
-// --- LOOP ---
 void loop()
 {
-  ERa.run();
+  serviceBackground();
+  maintainNetwork();
+  pollSerial();
+  checkEnrollButton();
+
+  if (millis() - lastFingerPoll >= FINGER_POLL_MS)
+  {
+    lastFingerPoll = millis();
+    checkFingerprint();
+  }
+  updateIdleLcd();
 }
