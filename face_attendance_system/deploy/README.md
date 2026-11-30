@@ -7,7 +7,7 @@ Pi bật lên là app tự chạy; app crash thì tự khởi động lại sau 
 Dừng app đang chạy tay (Ctrl+C) trước, vì hai tiến trình không thể cùng mở camera và cổng 5000.
 
 ```bash
-cd ~/face_attendance_system
+cd ~/IOT/face_attendance_system
 
 # 1. Cài unit và bật tự khởi động
 sudo cp deploy/face-attendance.service /etc/systemd/system/
