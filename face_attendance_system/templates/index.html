@@ -1,0 +1,608 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Face Attendance Dashboard</title>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --surface: rgba(26, 32, 44, 0.65);
+      --surface-2: rgba(45, 55, 72, 0.6);
+      --text: #e2e8f0;
+      --text-muted: #94a3b8;
+      --line: rgba(255, 255, 255, 0.08);
+      --good: #34d399;
+      --warn: #fbbf24;
+      --bad: #f87171;
+      --accent: #38bdf8;
+      --accent-gradient: linear-gradient(135deg, #38bdf8 0%, #818cf8 100%);
+      --glow: rgba(56, 189, 248, 0.15);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      min-height: 100vh;
+      background-color: var(--bg);
+      background-image: 
+        radial-gradient(circle at 15% 50%, rgba(56, 189, 248, 0.06) 0%, transparent 50%),
+        radial-gradient(circle at 85% 30%, rgba(129, 140, 248, 0.06) 0%, transparent 50%);
+      color: var(--text);
+      font-family: 'Inter', sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    main {
+      width: min(1200px, 95vw);
+      margin: 0 auto;
+      padding: 40px 0 60px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 32px;
+      animation: fadeInDown 0.5s ease-out;
+    }
+
+    h1 {
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: -0.5px;
+      background: var(--accent-gradient);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      margin-bottom: 4px;
+    }
+
+    h2 {
+      font-size: 18px;
+      font-weight: 600;
+      margin-bottom: 16px;
+      color: #fff;
+    }
+
+    .subtle {
+      color: var(--text-muted);
+      font-size: 14px;
+      font-weight: 400;
+    }
+
+    .status-pill {
+      min-width: 140px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      color: var(--text-muted);
+      padding: 10px 16px;
+      text-align: center;
+      font-size: 13px;
+      font-weight: 500;
+      border-radius: 999px;
+      backdrop-filter: blur(12px);
+      box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+      transition: all 0.3s ease;
+    }
+
+    .status-pill:hover {
+      border-color: rgba(255, 255, 255, 0.2);
+      color: #fff;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 1.5fr 1fr;
+      gap: 24px;
+      align-items: start;
+      margin-bottom: 24px;
+      animation: fadeInUp 0.6s ease-out;
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      padding: 24px;
+      border-radius: 16px;
+      backdrop-filter: blur(12px);
+      box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.1);
+      transition: transform 0.3s ease, box-shadow 0.3s ease;
+    }
+    
+    .panel:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 15px 35px -5px rgba(0, 0, 0, 0.2), 0 0 20px var(--glow);
+      border-color: rgba(255, 255, 255, 0.12);
+    }
+
+    .stream-container {
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      background: #000;
+      box-shadow: inset 0 0 20px rgba(0,0,0,0.5);
+    }
+
+    .stream {
+      display: block;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      object-fit: cover;
+      transition: opacity 0.3s;
+    }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 20px;
+      margin-bottom: 24px;
+      animation: fadeInUp 0.5s ease-out;
+    }
+
+    .stat {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      padding: 24px;
+      border-radius: 16px;
+      backdrop-filter: blur(12px);
+      transition: all 0.3s ease;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .stat::before {
+      content: '';
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      height: 3px;
+      background: var(--accent-gradient);
+      opacity: 0;
+      transition: opacity 0.3s ease;
+    }
+
+    .stat:hover {
+      transform: translateY(-4px);
+      box-shadow: 0 10px 20px -5px rgba(0, 0, 0, 0.2);
+      border-color: rgba(255, 255, 255, 0.12);
+    }
+
+    .stat:hover::before {
+      opacity: 1;
+    }
+
+    .stat-label {
+      color: var(--text-muted);
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+
+    .stat-value {
+      font-size: 36px;
+      font-weight: 700;
+      color: #fff;
+      line-height: 1;
+      margin-bottom: 8px;
+    }
+
+    .stat-detail {
+      color: var(--text-muted);
+      font-size: 13px;
+      word-break: break-word;
+    }
+
+    .identity-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+
+    .identity-item {
+      background: rgba(0, 0, 0, 0.2);
+      border: 1px solid var(--line);
+      padding: 16px;
+      border-radius: 12px;
+      transition: background 0.3s ease;
+    }
+
+    .identity-item:hover {
+      background: rgba(255, 255, 255, 0.03);
+    }
+
+    .identity-label {
+      color: var(--text-muted);
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      margin-bottom: 6px;
+      font-weight: 600;
+    }
+
+    .identity-value {
+      font-size: 18px;
+      font-weight: 600;
+      color: #fff;
+      word-break: break-word;
+    }
+
+    .section {
+      margin-top: 24px;
+      animation: fadeInUp 0.7s ease-out;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      border-radius: 16px;
+      backdrop-filter: blur(12px);
+      box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.1);
+    }
+
+    table {
+      width: 100%;
+      min-width: 800px;
+      border-collapse: separate;
+      border-spacing: 0;
+    }
+
+    th, td {
+      padding: 16px 20px;
+      text-align: left;
+      font-size: 14px;
+      white-space: nowrap;
+    }
+
+    th {
+      color: var(--text-muted);
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      background: rgba(0, 0, 0, 0.2);
+      border-bottom: 1px solid var(--line);
+    }
+
+    th:first-child { border-top-left-radius: 16px; }
+    th:last-child { border-top-right-radius: 16px; }
+
+    td {
+      border-bottom: 1px solid var(--line);
+      color: var(--text);
+      transition: background 0.2s;
+    }
+
+    tr:hover td {
+      background: rgba(255, 255, 255, 0.02);
+    }
+
+    tr:last-child td {
+      border-bottom: 0;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid transparent;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 999px;
+      background: var(--surface-2);
+      color: var(--text-muted);
+    }
+
+    .badge.good {
+      background: rgba(52, 211, 153, 0.1);
+      border-color: rgba(52, 211, 153, 0.2);
+      color: var(--good);
+    }
+
+    .badge.warn {
+      background: rgba(251, 191, 36, 0.1);
+      border-color: rgba(251, 191, 36, 0.2);
+      color: var(--warn);
+    }
+
+    .badge.bad {
+      background: rgba(248, 113, 113, 0.1);
+      border-color: rgba(248, 113, 113, 0.2);
+      color: var(--bad);
+    }
+
+    /* Animations */
+    @keyframes fadeInDown {
+      from { opacity: 0; transform: translateY(-20px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    @keyframes fadeInUp {
+      from { opacity: 0; transform: translateY(20px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    @media (max-width: 960px) {
+      .layout {
+        grid-template-columns: 1fr;
+      }
+      .stats {
+        grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      }
+    }
+
+    @media (max-width: 640px) {
+      header {
+        flex-direction: column;
+        align-items: flex-start;
+      }
+      .stats {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>Face Attendance Dashboard</h1>
+        <p class="subtle">Raspberry Pi Flask System</p>
+      </div>
+      <div class="status-pill" id="refresh-status">Đang tải...</div>
+    </header>
+
+    <div class="stats">
+      <div class="stat">
+        <div class="stat-label">Điểm danh hôm nay</div>
+        <div class="stat-value" id="attendance-count">0</div>
+        <div class="stat-detail" id="last-attendance">Chưa có dữ liệu</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Tổng Event Vân Tay</div>
+        <div class="stat-value" id="fingerprint-count">0</div>
+        <div class="stat-detail">Tất cả event trong ngày</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Nhân sự đã xác thực</div>
+        <div class="stat-value" id="people-count">0</div>
+        <div class="stat-detail">Đếm theo ID nhân sự</div>
+      </div>
+    </div>
+
+    <div class="layout">
+      <section class="panel">
+        <h2>Camera Stream</h2>
+        <div class="stream-container">
+          <img class="stream" src="/stream.mjpg" alt="Camera stream">
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Nhận Diện Khuôn Mặt</h2>
+        <div class="identity-grid">
+          <div class="identity-item">
+            <div class="identity-label">Person ID</div>
+            <div class="identity-value" id="face-person">Unknown</div>
+          </div>
+          <div class="identity-item">
+            <div class="identity-label">Độ chính xác</div>
+            <div class="identity-value" id="face-similarity">0.00</div>
+          </div>
+          <div class="identity-item">
+            <div class="identity-label">Trạng thái Khớp</div>
+            <div class="identity-value" id="face-matched">False</div>
+          </div>
+          <div class="identity-item">
+            <div class="identity-label">Cập nhật lúc</div>
+            <div class="identity-value" id="face-updated">--</div>
+          </div>
+          <div class="identity-item" style="grid-column: 1 / -1;">
+            <div class="identity-label">Thử thách liveness</div>
+            <div class="identity-value" id="liveness-instruction">Đang chờ camera</div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <section class="section">
+      <div class="panel" style="padding: 0; background: transparent; box-shadow: none; border: none;">
+        <h2 style="margin-left: 8px;">Lịch sử Điểm Danh</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Person</th>
+                <th>Fingerprint ID</th>
+                <th>Face Similarity</th>
+                <th>Fingerprint Confidence</th>
+                <th>Thời gian</th>
+                <th>Trạng thái</th>
+              </tr>
+            </thead>
+            <tbody id="attendance-body">
+              <tr><td colspan="6" style="text-align: center; color: var(--text-muted);">Đang tải dữ liệu...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="panel" style="padding: 0; background: transparent; box-shadow: none; border: none;">
+        <h2 style="margin-left: 8px;">Log Sự kiện Vân Tay</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Fingerprint ID</th>
+                <th>Confidence</th>
+                <th>Giờ Thiết Bị</th>
+                <th>Ngày Thiết Bị</th>
+                <th>Giờ Hệ Thống Nhận</th>
+                <th>Trạng thái thô</th>
+              </tr>
+            </thead>
+            <tbody id="events-body">
+              <tr><td colspan="6" style="text-align: center; color: var(--text-muted);">Đang tải dữ liệu...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const statusNode = document.getElementById("refresh-status");
+
+    function escapeHtml(value) {
+      return String(value ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
+    }
+
+    function formatNumber(value, digits = 2) {
+      if (typeof value !== "number") return "--";
+      return value.toFixed(digits);
+    }
+
+    function formatPercent(value) {
+      if (typeof value !== "number") return "--";
+      return `${(value * 100).toFixed(2)}%`;
+    }
+
+    function formatTime(value) {
+      if (!value) return "--";
+      return String(value).replace("T", " ");
+    }
+
+    function statusClass(status) {
+      if (status === "matched" || status === "fingerprint_matched") return "good";
+      if (status === "no_match" || status === "unknown_fingerprint_id") return "warn";
+      if (status === "face_mismatch" || status === "face_unknown") return "bad";
+      return "";
+    }
+
+    async function fetchJson(url) {
+      const response = await fetch(url, { cache: "no-store" });
+      if (!response.ok) {
+        throw new Error(`${url} returned ${response.status}`);
+      }
+      return response.json();
+    }
+
+    function renderSummary(summary) {
+      document.getElementById("attendance-count").textContent = summary.attendance_count ?? 0;
+      document.getElementById("fingerprint-count").textContent = summary.fingerprint_event_count ?? 0;
+      document.getElementById("people-count").textContent = summary.matched_people_count ?? 0;
+
+      const last = summary.last_attendance;
+      document.getElementById("last-attendance").textContent = last
+        ? `${last.person_id} / ID ${last.fingerprint_id} / ${formatTime(last.recorded_at)}`
+        : "Chưa có dữ liệu";
+    }
+
+    function renderIdentity(identity) {
+      document.getElementById("face-person").textContent = identity.person_id ?? "Unknown";
+      document.getElementById("face-similarity").textContent = formatPercent(identity.similarity ?? 0);
+      document.getElementById("face-matched").textContent = identity.matched ? "Thành công" : "Đang chờ";
+      document.getElementById("face-updated").textContent = identity.updated_at
+        ? new Date(identity.updated_at * 1000).toLocaleTimeString("vi-VN")
+        : "--";
+    }
+
+    function renderLiveness(liveness) {
+      const node = document.getElementById("liveness-instruction");
+      if (!liveness) {
+        node.textContent = "Thử thách chưa bật";
+        return;
+      }
+      node.textContent = liveness.instruction ?? "Đang chờ camera";
+    }
+
+    function renderAttendance(records) {
+      const body = document.getElementById("attendance-body");
+
+      if (!records.length) {
+        body.innerHTML = '<tr><td colspan="6" style="text-align: center; color: var(--text-muted);">Chưa có lịch sử điểm danh</td></tr>';
+        return;
+      }
+
+      body.innerHTML = records.map((record) => `
+        <tr>
+          <td style="font-weight: 500; color: #fff;">${escapeHtml(record.person_id)}</td>
+          <td>ID: ${escapeHtml(record.fingerprint_id)}</td>
+          <td>${formatPercent(record.face_similarity)}</td>
+          <td>${escapeHtml(record.fingerprint_confidence ?? "--")}</td>
+          <td>${escapeHtml(formatTime(record.recorded_at))}</td>
+          <td><span class="badge ${statusClass(record.status)}">${escapeHtml(record.status)}</span></td>
+        </tr>
+      `).join("");
+    }
+
+    function renderEvents(events) {
+      const body = document.getElementById("events-body");
+
+      if (!events.length) {
+        body.innerHTML = '<tr><td colspan="6" style="text-align: center; color: var(--text-muted);">Chưa có log vân tay</td></tr>';
+        return;
+      }
+
+      body.innerHTML = events.map((event) => `
+        <tr>
+          <td style="font-weight: 500; color: #fff;">ID: ${escapeHtml(event.fingerprint_id)}</td>
+          <td>${escapeHtml(event.confidence ?? "--")}</td>
+          <td>${escapeHtml(event.device_time ?? "--")}</td>
+          <td>${escapeHtml(event.device_date ?? "--")}</td>
+          <td>${escapeHtml(formatTime(event.received_at))}</td>
+          <td><span class="badge ${statusClass(event.raw_status)}">${escapeHtml(event.raw_status)}</span></td>
+        </tr>
+      `).join("");
+    }
+
+    async function refreshDashboard() {
+      try {
+        const [summary, attendance, events] = await Promise.all([
+          fetchJson("/api/dashboard/summary"),
+          fetchJson("/api/attendance/recent"),
+          fetchJson("/api/fingerprint-events/recent"),
+        ]);
+
+        renderSummary(summary);
+        renderAttendance(attendance);
+        renderEvents(events);
+        statusNode.textContent = `Cập nhật: ${new Date().toLocaleTimeString("vi-VN")}`;
+      } catch (error) {
+        console.error(error);
+        statusNode.textContent = "Dashboard Lỗi";
+      }
+    }
+
+    async function refreshBiometricStatus() {
+      try {
+        const state = await fetchJson("/api/biometric/current");
+        if (state.identity) renderIdentity(state.identity);
+        renderLiveness(state.liveness);
+      } catch (error) {
+        console.error(error);
+      }
+    }
+
+    refreshDashboard();
+    refreshBiometricStatus();
+    setInterval(refreshDashboard, 3000);
+    setInterval(refreshBiometricStatus, 700);
+  </script>
+</body>
+</html>

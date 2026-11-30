@@ -1,0 +1,47 @@
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+.venv_*/
+venv/
+
+# Generated data and biometric data
+datasets/
+models/recognition/embeddings.json
+models/yolo/recognition/embeddings.json
+models/embeddings/
+
+# Downloaded models
+*.pt
+*.tflite
+
+# Runtime files
+*.log
+logs/
+data/*.sqlite3-wal
+data/*.sqlite3-shm
+data/*.bak_*
+
+# Device secrets (HMAC keys of the ESP32 devices)
+device_secrets.json
+core
+core.*
+
+# Old environment files
+requirements-py314-backup.txt
+pyenv-installer.sh
+
+# Editors
+.vscode/
+.idea/
+
+# Local overrides for the systemd service (deploy/face-attendance.env.example)
+deploy/face-attendance.env
+
+# Attendance database: personal data, stays on the Pi (backups: data/*.bak_*)
+data/*.sqlite3
+
+# Face embedding backups are biometric data
+models/recognition/embeddings.json.bak_*

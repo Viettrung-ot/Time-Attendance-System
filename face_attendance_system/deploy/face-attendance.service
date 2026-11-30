@@ -1,0 +1,35 @@
+# systemd unit for the face attendance server (Plan 6.3, Step 5b).
+# Install: see deploy/README.md
+[Unit]
+Description=Face attendance server (camera + liveness + ESP32 fingerprint 2FA)
+Documentation=file:///home/trung/face_attendance_system/deploy/README.md
+After=network-online.target time-sync.target
+Wants=network-online.target
+# Stop retrying after 5 crashes within 5 minutes (see `systemctl status`).
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=trung
+Group=trung
+SupplementaryGroups=video render gpio
+WorkingDirectory=/home/trung/face_attendance_system
+ExecStart=/home/trung/face_attendance_system/.venv/bin/python app.py
+# Optional overrides (BIOMETRIC_LOG, LOG_LEVEL, ...). Never put secrets here;
+# device keys stay in device_secrets.json.
+EnvironmentFile=-/home/trung/face_attendance_system/deploy/face-attendance.env
+Environment=PYTHONUNBUFFERED=1
+
+Restart=on-failure
+RestartSec=5
+# SIGTERM -> SystemExit in app.py -> camera released; SIGKILL after 15 s.
+KillMode=mixed
+TimeoutStopSec=15
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
