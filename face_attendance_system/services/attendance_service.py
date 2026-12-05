@@ -431,6 +431,15 @@ class AttendanceService:
         with self.connect() as connection:
             return self._person_for_fingerprint(connection, fingerprint_id)
 
+    def get_persons(self):
+        with self.connect_rows() as connection:
+            return [
+                {"person_id": row["person_id"], "display_name": row["display_name"]}
+                for row in connection.execute(
+                    "SELECT person_id, display_name FROM persons ORDER BY person_id"
+                )
+            ]
+
     def get_recent_attendance(self, limit=20):
         with self.connect_rows() as connection:
             rows = connection.execute(

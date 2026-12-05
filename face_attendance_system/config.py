@@ -12,6 +12,10 @@ ATTENDANCE_COOLDOWN_SECONDS = 60
 
 ATTENDANCE_DB_PATH = BASE_DIR / "data" / "attendance.sqlite3"
 
+# Excel export (Plan Mục 9): start of the work shift used for the "late"
+# column, "HH:MM" (e.g. 08:00). Empty = no late column.
+WORK_START = os.getenv("WORK_START", "")
+
 # --- ESP32 fingerprint device authentication (Plan section 4) -------------
 # Per-device HMAC-SHA256 secrets. Loaded from DEVICE_SECRETS_FILE (JSON,
 # git-ignored) and/or environment variables, e.g. ESP32_01_SECRET /

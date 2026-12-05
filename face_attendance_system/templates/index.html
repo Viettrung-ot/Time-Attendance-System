@@ -330,6 +330,67 @@
       to { opacity: 1; transform: translateY(0); }
     }
 
+    .export-form {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      align-items: flex-end;
+    }
+
+    .export-field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 0.85rem;
+      color: var(--text-muted);
+    }
+
+    .export-field input[type="date"],
+    .export-field select {
+      background: rgba(15, 23, 42, 0.8);
+      color: var(--text);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 9px 12px;
+      font: inherit;
+      color-scheme: dark;
+      min-width: 160px;
+    }
+
+    .export-check {
+      flex-direction: row;
+      align-items: center;
+      gap: 8px;
+      padding-bottom: 10px;
+    }
+
+    .export-button {
+      background: var(--accent-gradient);
+      color: #0b0f19;
+      border: none;
+      border-radius: 10px;
+      padding: 10px 20px;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .export-button:disabled {
+      opacity: 0.6;
+      cursor: wait;
+    }
+
+    .export-message {
+      margin-top: 12px;
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      min-height: 1.2em;
+    }
+
+    .export-message.error {
+      color: var(--bad);
+    }
+
     @media (max-width: 960px) {
       .layout {
         grid-template-columns: 1fr;
@@ -412,6 +473,31 @@
         </div>
       </section>
     </div>
+
+    <section class="section">
+      <div class="panel">
+        <h2>Xuất Excel</h2>
+        <form id="export-form" class="export-form">
+          <label class="export-field">Từ ngày
+            <input type="date" id="export-from" required>
+          </label>
+          <label class="export-field">Đến ngày
+            <input type="date" id="export-to" required>
+          </label>
+          <label class="export-field">Người
+            <select id="export-person">
+              <option value="">Tất cả</option>
+            </select>
+          </label>
+          <label class="export-field export-check">
+            <input type="checkbox" id="export-events">
+            Kèm sự kiện vân tay
+          </label>
+          <button type="submit" class="export-button" id="export-button">Tải Excel</button>
+        </form>
+        <div class="export-message" id="export-message"></div>
+      </div>
+    </section>
 
     <section class="section">
       <div class="panel" style="padding: 0; background: transparent; box-shadow: none; border: none;">
@@ -598,6 +684,74 @@
         console.error(error);
       }
     }
+
+    function isoDate(value) {
+      const local = new Date(value.getTime() - value.getTimezoneOffset() * 60000);
+      return local.toISOString().slice(0, 10);
+    }
+
+    async function initExportForm() {
+      const today = new Date();
+      document.getElementById("export-from").value =
+        isoDate(new Date(today.getFullYear(), today.getMonth(), 1));
+      document.getElementById("export-to").value = isoDate(today);
+
+      try {
+        const persons = await fetchJson("/api/persons");
+        const select = document.getElementById("export-person");
+        for (const person of persons) {
+          const option = document.createElement("option");
+          option.value = person.person_id;
+          option.textContent = person.display_name || person.person_id;
+          select.appendChild(option);
+        }
+      } catch (error) {
+        console.error(error);
+      }
+    }
+
+    async function downloadExport(event) {
+      event.preventDefault();
+      const message = document.getElementById("export-message");
+      const button = document.getElementById("export-button");
+      const params = new URLSearchParams({
+        from: document.getElementById("export-from").value,
+        to: document.getElementById("export-to").value,
+      });
+      const person = document.getElementById("export-person").value;
+      if (person) params.set("person_id", person);
+      if (document.getElementById("export-events").checked) params.set("include_events", "1");
+
+      button.disabled = true;
+      message.className = "export-message";
+      message.textContent = "Đang tạo file...";
+      try {
+        const response = await fetch(`/api/export/attendance.xlsx?${params}`);
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}));
+          throw new Error(body.message || `HTTP ${response.status}`);
+        }
+        const disposition = response.headers.get("Content-Disposition") || "";
+        const match = disposition.match(/filename="([^"]+)"/);
+        const url = URL.createObjectURL(await response.blob());
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = match ? match[1] : "cham_cong.xlsx";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+        message.textContent = `Đã tải ${link.download}`;
+      } catch (error) {
+        message.className = "export-message error";
+        message.textContent = `Không xuất được: ${error.message}`;
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    document.getElementById("export-form").addEventListener("submit", downloadExport);
+    initExportForm();
 
     refreshDashboard();
     refreshBiometricStatus();
