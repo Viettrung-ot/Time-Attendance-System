@@ -27,7 +27,7 @@ Tài liệu này là thiết kế kỹ thuật chốt phương án thi công (Fi
 | 7 | Nghiệm thu thực địa PAD + 2FA (Mục 8.2) | Chưa làm — 2FA đúng người đã đạt 1 lần (2026-11-28) |
 | 8 | Kiểm thử hệ thống toàn diện trên mô hình thực tế: phần cứng → mạng → firmware → server → DB → dashboard (Mục 8.3) | Chưa làm — chạy sau Step 5b; dùng làm nghiệm thu cuối trước demo/báo cáo |
 | 10 | Xuất báo cáo chấm công ra Excel (.xlsx) từ dashboard + dòng lệnh (Mục 9) | **Code xong** (2026-12-05): `services/export_service.py` (XlsxWriter), `GET /api/export/attendance.xlsx` + `GET /api/persons`, khối "Xuất Excel" trên dashboard, `tools/export_excel.py`, `WORK_START`; 20 test mới (tổng 117 OK). Đo trên Pi khi service đang chạy: 1.000 bản ghi 0.42 s, 10.000 bản ghi 4.0 s (mục tiêu 3 s **chưa đạt** ở 10.000; dữ liệu thực tế ~1.000 bản ghi/tháng). Đã thử trên dashboard (2026-12-05, 2 lần xuất từ máy Windows, có dòng log). Ảnh hưởng FPS: 10 lần xuất liên tiếp dữ liệu thật (10 bản ghi + 257 sự kiện, ~80 ms/lần) → FPS 7.1 → 5.9 trong ~1 s rồi về 7.2. **Còn lại:** xác nhận mở file trên Excel/LibreOffice (TC F5) |
-| 9 | Đo đạc hiệu năng & đánh giá thực nghiệm: độ chính xác, latency, CPU/RAM/nhiệt, độ ổn định (Mục 8.4) | Chưa làm — cần bổ sung công cụ đo trước (8.4.6); chạy song song với Step 8 |
+| 9 | Đo đạc hiệu năng & đánh giá thực nghiệm: độ chính xác, latency, CPU/RAM/nhiệt, độ ổn định (Mục 8.4) | **Đang làm** — công cụ đo phía server xong (2026-12-05): `tools/resource_monitor.py` (CPU/RSS/nhiệt/xung nhịp/sụt áp → CSV, tóm tắt + độ dốc RAM), `duration_ms` cho `/api/log` (log JSONL + journal), lý do hủy phiên liveness + IoU + thời gian đã PASSED trong `identity_reset`, `analyze_biometric_log.py` có median/P95/P99 + `--csv`; 126 test OK. Baseline (2026-12-05): service ~140% CPU (trên 400%), hệ thống ~41%, RSS ~560 MB, 44 °C. **Còn lại:** firmware `[TIME]`/heap (PR riêng), `tools/eval_report.py`, chạy các phiên đo |
 
 Nguyên tắc: sửa từng bước nhỏ, đo số liệu thật trước khi đổi ngưỡng, không refactor lớn khi chưa xác minh luồng hiện tại.
 
@@ -510,10 +510,10 @@ Mục tiêu: có **số liệu đo thật, lặp lại được** cho 4 nhóm ch
 * **Lặp lại:** các phép đo chính (latency, CPU) chạy 3 lần ở 3 thời điểm; báo độ lệch giữa các lần.
 
 #### 8.4.6. Công cụ cần bổ sung trước khi đo
-1. `tools/resource_monitor.py` → CSV tài nguyên (8.4.4).
-2. Thêm `duration_ms` vào event `api_log` (server).
+1. ✅ `tools/resource_monitor.py` → CSV tài nguyên (8.4.4). Throttle flags (`vcgencmd`) cần root → thay bằng cảnh báo sụt áp `hwmon/rpi_volt`, nhiệt độ và xung nhịp CPU.
+2. ✅ Thêm `duration_ms` vào event `api_log` (server). Thêm: lý do hủy phiên liveness (`iou_jump` kèm IoU, `challenge_timeout`, `session_cap`, `no_face`, `multiple_faces`, `invalidated`).
 3. Firmware: dòng Serial `[TIME] sensor=… http=… total=…` và heap/RSSI định kỳ (repo IOT, PR riêng).
-4. Mở rộng `tools/analyze_biometric_log.py`: P95/P99, xuất CSV.
+4. ✅ Mở rộng `tools/analyze_biometric_log.py`: P95/P99, xuất CSV.
 5. `tools/eval_report.py`: gộp JSONL + CSV tài nguyên + DB → bảng chỉ số so với mục tiêu và biểu đồ (histogram latency, timeline CPU/RAM/nhiệt, ROC nhận diện).
 
 #### 8.4.7. Trình bày kết quả

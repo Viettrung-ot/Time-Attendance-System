@@ -304,7 +304,7 @@ class FrameProcessorService:
     # Statuses after the challenge has started: the identity is locked.
     LOCKED_LIVENESS_STATUSES = frozenset({"CHALLENGE", "PASSED"})
 
-    def _reset_identity(self, reason):
+    def _reset_identity(self, reason, **details):
         if (
             self.identity_history
             or self.latest_recognition_results
@@ -315,6 +315,12 @@ class FrameProcessorService:
                 reason=reason,
                 history=list(self.identity_history),
                 session_person=self.session_person_id,
+                passed_for_s=(
+                    round(time.time() - self.session_passed_at, 2)
+                    if self.session_passed_at is not None
+                    else None
+                ),
+                **details,
             )
         self.identity_history.clear()
         self.latest_recognition_results = {}
@@ -405,7 +411,11 @@ class FrameProcessorService:
         if status not in self.TRACKED_LIVENESS_STATUSES:
             self._reset_identity(f"liveness_{status.lower()}")
         elif epoch_changed:
-            self._reset_identity("liveness_session_reset")
+            self._reset_identity(
+                "liveness_session_reset",
+                liveness_reason=active_result.reset_reason,
+                iou=active_result.reset_iou,
+            )
 
         if status in self.LOCKED_LIVENESS_STATUSES and self.session_person_id is None:
             person, matched = self.vote_state()
