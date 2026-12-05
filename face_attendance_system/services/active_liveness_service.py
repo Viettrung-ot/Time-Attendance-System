@@ -27,6 +27,11 @@ class ActiveLivenessResult:
     # MediaPipe backend only: eye aspect ratio and the adaptive open baseline.
     ear: object = None
     ear_baseline: object = None
+    # Why the last reset happened (no_face, multiple_faces, iou_jump,
+    # challenge_timeout, session_cap, invalidated) and, for iou_jump, the
+    # IoU between the previous and the current face box (Plan 8.4.5).
+    reset_reason: object = None
+    reset_iou: object = None
 
 
 class ActiveLivenessService:
@@ -95,6 +100,8 @@ class ActiveLivenessService:
         self._eyes_detected = 0
         self._eye_boxes = ()
         self._epoch = 0
+        self._reset_reason = None
+        self._reset_iou = None
 
     def update(
         self,
@@ -114,7 +121,7 @@ class ActiveLivenessService:
         """
         if face_count != 1 or face is None or not face.is_valid:
             with self.lock:
-                self._reset_session()
+                self._reset_session("multiple_faces" if face_count > 1 else "no_face")
                 if face_count > 1:
                     self._status = "MULTIPLE_FACES"
                     self._instruction = "Chỉ để một khuôn mặt trong khung hình"
@@ -133,12 +140,10 @@ class ActiveLivenessService:
         current_time = time.monotonic()
 
         with self.lock:
-            if (
-                self._last_box is not None
-                and self._intersection_over_union(self._last_box, face)
-                < self.FACE_IOU_RESET_THRESHOLD
-            ):
-                self._reset_session()
+            if self._last_box is not None:
+                iou = self._intersection_over_union(self._last_box, face)
+                if iou < self.FACE_IOU_RESET_THRESHOLD:
+                    self._reset_session("iou_jump", iou=iou)
 
             self._last_box = face
 
@@ -161,13 +166,13 @@ class ActiveLivenessService:
                     self._status = "PASSED"
                     self._instruction = "Đã xác thực liveness"
                     return self._result(True)
-                self._reset_challenge()
+                self._reset_challenge("session_cap")
 
             if self._phase_started_at is not None and (
                 current_time - self._phase_started_at
                 > self.CHALLENGE_TIMEOUT_SECONDS
             ):
-                self._reset_challenge()
+                self._reset_challenge("challenge_timeout")
 
             if self._phase == "WAIT_OPEN":
                 if eye_state is True:
@@ -230,7 +235,7 @@ class ActiveLivenessService:
     def invalidate(self, instruction="Thực hiện lại thử thách"):
         """Drop the current session (e.g. the identity changed on the track)."""
         with self.lock:
-            self._reset_session()
+            self._reset_session("invalidated")
             self._status = "WAITING"
             self._instruction = instruction
 
@@ -309,8 +314,10 @@ class ActiveLivenessService:
             return f"Nhắm rồi mở mắt {self._blink_target} lần ({self._blink_count}/{self._blink_target})"
         return f"Nhắm rồi mở mắt ({self._blink_count}/{self._blink_target})"
 
-    def _reset_challenge(self):
+    def _reset_challenge(self, reason=None, iou=None):
         self._epoch += 1
+        self._reset_reason = reason
+        self._reset_iou = None if iou is None else round(iou, 3)
         self._phase = "WAIT_OPEN"
         self._blink_target = 0
         self._blink_count = 0
@@ -321,13 +328,13 @@ class ActiveLivenessService:
         self._status = "WAITING"
         self._instruction = "Nhìn thẳng camera, mở mắt"
 
-    def _reset_session(self):
+    def _reset_session(self, reason=None, iou=None):
         self._last_box = None
         self._eyes_detected = 0
         self._eye_boxes = ()
         self._eye_tracker.reset()
         self._ear = None
-        self._reset_challenge()
+        self._reset_challenge(reason, iou)
         self._status = "NO_FACE"
         self._instruction = "Đưa một khuôn mặt vào camera"
 
@@ -341,6 +348,8 @@ class ActiveLivenessService:
             eyes_detected=self._eyes_detected,
             session_epoch=self._epoch,
             eye_boxes=self._eye_boxes,
+            reset_reason=self._reset_reason,
+            reset_iou=self._reset_iou,
             ear=None if self._ear is None else round(self._ear, 4),
             ear_baseline=(
                 None

@@ -323,3 +323,36 @@ class RegistryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecordingLogger:
+    enabled = True
+    path = None
+
+    def __init__(self):
+        self.events = []
+
+    def log(self, event, **fields):
+        self.events.append((event, fields))
+
+    def close(self):
+        pass
+
+
+class ApiLogTimingTests(ApiLogTestCase):
+    """Plan 8.4.3: the server-side processing time of /api/log is logged."""
+
+    def test_duration_is_logged(self):
+        recorder = RecordingLogger()
+        app = Flask(__name__)
+        register_routes(app, FakeFrameProcessor(), self.attendance, self.identity,
+                        event_logger=recorder, device_registry=self.registry)
+        self.live_face()
+        response = self.post(client=app.test_client())
+        self.assertEqual(response.status_code, 200)
+
+        api_logs = [fields for event, fields in recorder.events if event == "api_log"]
+        self.assertEqual(len(api_logs), 1)
+        self.assertIsInstance(api_logs[0]["duration_ms"], float)
+        self.assertGreater(api_logs[0]["duration_ms"], 0)
+        self.assertEqual(api_logs[0]["status"], "attendance_recorded")

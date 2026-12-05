@@ -1,9 +1,10 @@
-from flask import Response, jsonify, render_template, request
+from flask import Response, g, jsonify, render_template, request
 
 import json
 import logging
 import re
 import subprocess
+import time
 from pathlib import Path
 
 from config import (
@@ -111,10 +112,24 @@ def register_routes(
     event_logger=None,
     device_registry=None,
 ):
+    @app.before_request
+    def start_api_log_timer():
+        if request.path == "/api/log":
+            g.api_log_started = time.perf_counter()
+
     @app.after_request
     def log_api_log_decision(response):
         if request.path != "/api/log":
             return response
+
+        # Server-side processing time: HMAC + replay checks + SQLite
+        # transaction + 2FA decision (Plan 8.4.3).
+        started = g.get("api_log_started")
+        duration_ms = (
+            round((time.perf_counter() - started) * 1000.0, 2)
+            if started is not None
+            else None
+        )
 
         payload = request.get_json(silent=True)
         body = response.get_json(silent=True) or {}
@@ -124,13 +139,14 @@ def register_routes(
         log_level = logging.INFO if response.status_code < 400 else logging.WARNING
         logger.log(
             log_level,
-            "/api/log %s device=%s finger=%s status=%s reason=%s replay=%s",
+            "/api/log %s device=%s finger=%s status=%s reason=%s replay=%s ms=%s",
             response.status_code,
             request.headers.get("X-Device-ID"),
             payload.get("id") if isinstance(payload, dict) else None,
             body.get("status") or body.get("error"),
             body.get("reason"),
             response.headers.get("X-Idempotent-Replay") == "true",
+            duration_ms,
         )
 
         if event_logger is None:
@@ -139,6 +155,7 @@ def register_routes(
         event_logger.log(
             "api_log",
             http_status=response.status_code,
+            duration_ms=duration_ms,
             device_id=request.headers.get("X-Device-ID"),
             sequence=request.headers.get("X-Sequence"),
             idempotent_replay=response.headers.get("X-Idempotent-Replay") == "true",

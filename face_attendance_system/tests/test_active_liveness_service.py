@@ -79,6 +79,31 @@ class ActiveLivenessSessionTests(unittest.TestCase):
         result = driver.step(True, face=moved)
         self.assertNotEqual(result.status, "PASSED")
 
+    def test_reset_reason_is_reported(self):
+        """Plan 8.4.5: every session reset says why (and the IoU of a jump)."""
+        driver = ScriptedLiveness(session_max_seconds=5.0)
+        self.assertIsNone(driver.step(True).reset_reason)
+
+        driver.pass_challenge()
+        moved = FaceDetection(450, 150, 120, 150, 0.9)
+        result = driver.step(True, face=moved)
+        self.assertEqual(result.reset_reason, "iou_jump")
+        self.assertEqual(result.reset_iou, 0.0)
+
+        driver.pass_challenge()
+        self.assertEqual(driver.step(True, seconds=5.5).reset_reason, "session_cap")
+
+        self.assertEqual(driver.step(True, face=None, face_count=0).reset_reason, "no_face")
+        self.assertEqual(driver.step(True, face_count=2).reset_reason, "multiple_faces")
+
+        driver.step(True)
+        driver.step(True)
+        driver.step(True)  # challenge starts
+        self.assertEqual(driver.step(True, seconds=13).reset_reason, "challenge_timeout")
+
+        driver.service.invalidate("again")
+        self.assertEqual(driver.step(True).reset_reason, "invalidated")
+
     def test_invalidate_drops_passed_session(self):
         driver = ScriptedLiveness()
         driver.pass_challenge()
