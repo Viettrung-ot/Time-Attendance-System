@@ -26,7 +26,7 @@ Tài liệu này là thiết kế kỹ thuật chốt phương án thi công (Fi
 | 6 | Bộ test tự động (state machine, golden recognition, API, migration, tải) | Một phần (unit test cơ bản) |
 | 7 | Nghiệm thu thực địa PAD + 2FA (Mục 8.2) | Chưa làm — 2FA đúng người đã đạt 1 lần (2026-11-28) |
 | 8 | Kiểm thử hệ thống toàn diện trên mô hình thực tế: phần cứng → mạng → firmware → server → DB → dashboard (Mục 8.3) | Chưa làm — chạy sau Step 5b; dùng làm nghiệm thu cuối trước demo/báo cáo |
-| 10 | Xuất báo cáo chấm công ra Excel (.xlsx) từ dashboard + dòng lệnh (Mục 9) | Chưa làm — làm sau Step 5b, trước Step 8 (để Step 8 kiểm thử luôn, TC F5) |
+| 10 | Xuất báo cáo chấm công ra Excel (.xlsx) từ dashboard + dòng lệnh (Mục 9) | **Code xong** (2026-12-05): `services/export_service.py` (XlsxWriter), `GET /api/export/attendance.xlsx` + `GET /api/persons`, khối "Xuất Excel" trên dashboard, `tools/export_excel.py`, `WORK_START`; 20 test mới (tổng 117 OK). Đo trên Pi khi service đang chạy: 1.000 bản ghi 0.42 s, 10.000 bản ghi 4.0 s (mục tiêu 3 s **chưa đạt** ở 10.000; dữ liệu thực tế ~1.000 bản ghi/tháng). **Còn lại:** thử trên dashboard + mở file trên Excel/LibreOffice (TC F5), đo ảnh hưởng FPS khi xuất |
 | 9 | Đo đạc hiệu năng & đánh giá thực nghiệm: độ chính xác, latency, CPU/RAM/nhiệt, độ ổn định (Mục 8.4) | Chưa làm — cần bổ sung công cụ đo trước (8.4.6); chạy song song với Step 8 |
 
 Nguyên tắc: sửa từng bước nhỏ, đo số liệu thật trước khi đổi ngưỡng, không refactor lớn khi chưa xác minh luồng hiện tại.
@@ -527,7 +527,7 @@ Mục tiêu: có **số liệu đo thật, lặp lại được** cho 4 nhóm ch
 Mục tiêu: người quản lý tải file `.xlsx` bảng chấm công theo khoảng ngày (và theo người) trực tiếp từ dashboard, mở được bằng Excel / LibreOffice / Google Sheets, không cần đọc SQLite.
 
 ### 9.1. Thư viện & phụ thuộc
-* `openpyxl` (thuần Python, chạy được trên Pi ARM; **chưa có trong venv** → thêm vào requirements). Dùng chế độ `write_only` để ghi nhiều dòng mà không tốn RAM.
+* **`XlsxWriter` 3.2.0** để ghi file (thuần Python, `in_memory` — không ghi file tạm ra thẻ nhớ). Đo 2026-12-05 trên Pi khi service đang chạy, 10.000 dòng × 11 cột: openpyxl 9.6–11.2 s (kể cả có `lxml`), openpyxl `write_only` 10.5 s, **XlsxWriter 3.1 s**. `openpyxl` chỉ dùng trong test để đọc lại file.
 
 ### 9.2. Giao diện xuất
 * **API:** `GET /api/export/attendance.xlsx?from=YYYY-MM-DD&to=YYYY-MM-DD[&person_id=...][&include_events=1]`
@@ -549,14 +549,14 @@ Mục tiêu: người quản lý tải file `.xlsx` bảng chấm công theo kho
 * **Định dạng:** tiêu đề in đậm, cố định hàng tiêu đề (freeze panes), bật AutoFilter, độ rộng cột vừa nội dung; ngày/giờ ghi bằng **kiểu ngày giờ thật của Excel** (không phải chuỗi) với định dạng `dd/mm/yyyy`, `hh:mm:ss` để lọc/sắp xếp được; độ giống ghi dạng phần trăm. Giờ theo múi ICT (cùng múi với `recorded_at`).
 
 ### 9.4. Bảo mật & quyền riêng tư
-* **Chống formula injection:** chuỗi bắt đầu bằng `=`, `+`, `-`, `@` (vd. tên người) phải ghi ở dạng văn bản — openpyxl tự hiểu `"=..."` là công thức.
+* **Chống formula injection:** mọi chuỗi ghi bằng `write_string` (không bao giờ là công thức); chuỗi bắt đầu bằng `=`, `+`, `-`, `@`, tab, CR còn có style `quotePrefix` để Excel giữ là văn bản kể cả khi người dùng sửa ô. Có test.
 * **Không xuất:** embedding khuôn mặt, ảnh, secret thiết bị, `response_payload` thô, `boot_id`.
 * Endpoint chứa dữ liệu cá nhân → **phải nằm sau đăng nhập quản trị** khi tính năng đăng nhập dashboard được làm (hiện là tồn đọng E6); trong lúc chưa có, chỉ chạy trong LAN và ghi rõ rủi ro trong báo cáo.
 * Ghi log mỗi lần xuất (thời điểm, khoảng ngày, số dòng, địa chỉ IP người tải).
 
 ### 9.5. Hiệu năng
 * Truy vấn theo khoảng `recorded_at` / `received_at` dùng index (Mục 5.1 bước 7); tạo file trong bộ nhớ (`BytesIO`), không ghi tạm ra thẻ nhớ.
-* Mục tiêu: 10.000 bản ghi xuất ≤ 3 s trên Pi 4, không làm FPS camera giảm rõ rệt (đo theo 8.4.3).
+* Mục tiêu: 10.000 bản ghi xuất ≤ 3 s trên Pi 4, không làm FPS camera giảm rõ rệt (đo theo 8.4.3). **Đo 2026-12-05:** 10.000 bản ghi 4.0 s, 1.000 bản ghi 0.42 s (service chạy song song, load ~3.5). Việc xuất chạy trong luồng Flask cùng tiến trình với xử lý camera (chung GIL) → cần đo FPS trong lúc xuất; nếu giảm rõ, chuyển sang tiến trình con.
 
 ### 9.6. Kiểm thử
 * Unit test `tests/test_export_service.py`: mở file sinh ra bằng openpyxl, kiểm tra tên sheet, tiêu đề cột, số dòng = số bản ghi trong khoảng, ô ngày/giờ đúng kiểu datetime, lọc theo `person_id`, khoảng rỗng → file chỉ có tiêu đề, tên bắt đầu bằng `=` không thành công thức, tính đúng giờ vào/ra.

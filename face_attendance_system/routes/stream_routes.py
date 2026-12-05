@@ -3,8 +3,11 @@ from flask import Response, jsonify, render_template, request
 import json
 import logging
 import re
+import subprocess
+from pathlib import Path
 
 from config import (
+    WORK_START,
     DEVICE_MAX_BODY_BYTES,
     DEVICE_TIMESTAMP_TOLERANCE_SECONDS,
     FACE_FINGERPRINT_MATCH_WINDOW_SECONDS,
@@ -12,10 +15,30 @@ from config import (
 from services.attendance_service import ReplayError
 from services.device_auth_service import DeviceAuthError, authenticate_request
 from services.two_factor_service import evaluate_two_factor
+from services.export_service import (
+    XLSX_MIME,
+    build_attendance_workbook,
+    export_filename,
+    parse_export_request,
+    parse_work_start,
+)
 
 EVENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 logger = logging.getLogger(__name__)
+
+
+def app_version():
+    """Short git commit of the running code, for the export "Thông tin" sheet."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=Path(__file__).resolve().parent.parent,
+            capture_output=True, text=True, timeout=2, check=True,
+        )
+        return result.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
 
 
 def parse_fingerprint_event(raw_body):
@@ -192,6 +215,56 @@ def register_routes(
             return jsonify({"error": "Attendance service is not configured"}), 503
 
         return jsonify(attendance_service.get_recent_fingerprint_events(limit=20))
+
+    work_start = parse_work_start(WORK_START)  # fail at startup if malformed
+    version = app_version()
+
+    @app.get("/api/persons")
+    def list_persons():
+        if attendance_service is None:
+            return jsonify({"error": "Attendance service is not configured"}), 503
+        return jsonify(attendance_service.get_persons())
+
+    @app.get("/api/export/attendance.xlsx")
+    def export_attendance():
+        # Personal data: must move behind the admin login once the
+        # dashboard has one (Plan Mục 9.4, tồn đọng E6).
+        if attendance_service is None:
+            return jsonify({"error": "Attendance service is not configured"}), 503
+        try:
+            export_request = parse_export_request(
+                request.args.get("from"),
+                request.args.get("to"),
+                request.args.get("person_id"),
+                request.args.get("include_events"),
+            )
+        except ValueError as error:
+            return jsonify({"error": "invalid_request", "message": str(error)}), 400
+
+        content, stats = build_attendance_workbook(
+            attendance_service.db_path,
+            export_request,
+            work_start=work_start,
+            app_version=version,
+        )
+        logger.info(
+            "Excel export from=%s to=%s person=%s events=%s records=%d client=%s",
+            export_request.date_from,
+            export_request.date_to,
+            export_request.person_id or "all",
+            export_request.include_events,
+            stats["records"],
+            request.remote_addr,
+        )
+        filename = export_filename(export_request)
+        return Response(
+            content,
+            mimetype=XLSX_MIME,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.get("/api/identity/current")
     def current_identity():
