@@ -86,6 +86,7 @@ const char pass[] = WIFI_PASSWORD;
 #define CONFIDENCE_THRESHOLD 60     // độ tin cậy tối thiểu của AS608
 #define MAX_RETRY_ATTEMPTS 3        // số lần thử đọc lại khi quét
 #define RETRY_DELAY_MS 100
+#define FINGER_SETTLE_MS 300       // chờ ngón ép phẳng trước lần chụp đầu (phiên đo 2: ảnh lúc vừa chạm luôn trượt)
 #define MAX_FINGER_ID 127           // server chấp nhận ID 0..127 (0 = không khớp)
 #define FINGER_POLL_MS 200
 #define SAME_ID_COOLDOWN_MS 2000
@@ -615,6 +616,11 @@ void checkFingerprint()
 
   Serial.println("[DETECT] Có ngón tay");
   lcdShow("Dang xac thuc", "Giu yen ngon tay", 10000);
+
+  // Ảnh dùng để phát hiện được chụp lúc ngón tay vừa chạm (mới một phần vân tay).
+  // Đợi ngón ép phẳng rồi chụp lại; nếu ngón đã nhấc ra thì lần đọc 1 ghi "lifted".
+  delay(FINGER_SETTLE_MS);
+  p = finger.getImage();
 
   FingerprintAuth auth = authenticateFingerprint(p);
   uint16_t id = auth.isValid ? auth.id : 0; // 0 = không khớp
