@@ -27,7 +27,7 @@ Tài liệu này là thiết kế kỹ thuật chốt phương án thi công (Fi
 | 7 | Nghiệm thu thực địa PAD + 2FA (Mục 8.2) | Chưa làm — 2FA đúng người đã đạt 1 lần (2026-11-28) |
 | 8 | Kiểm thử hệ thống toàn diện trên mô hình thực tế: phần cứng → mạng → firmware → server → DB → dashboard (Mục 8.3) | Chưa làm — chạy sau Step 5b; dùng làm nghiệm thu cuối trước demo/báo cáo |
 | 10 | Xuất báo cáo chấm công ra Excel (.xlsx) từ dashboard + dòng lệnh (Mục 9) | **Code xong** (2026-12-05): `services/export_service.py` (XlsxWriter), `GET /api/export/attendance.xlsx` + `GET /api/persons`, khối "Xuất Excel" trên dashboard, `tools/export_excel.py`, `WORK_START`; 20 test mới (tổng 117 OK). Đo trên Pi khi service đang chạy: 1.000 bản ghi 0.42 s, 10.000 bản ghi 4.0 s (mục tiêu 3 s **chưa đạt** ở 10.000; dữ liệu thực tế ~1.000 bản ghi/tháng). Đã thử trên dashboard (2026-12-05, 2 lần xuất từ máy Windows, có dòng log). Ảnh hưởng FPS: 10 lần xuất liên tiếp dữ liệu thật (10 bản ghi + 257 sự kiện, ~80 ms/lần) → FPS 7.1 → 5.9 trong ~1 s rồi về 7.2. **Còn lại:** xác nhận mở file trên Excel/LibreOffice (TC F5) |
-| 9 | Đo đạc hiệu năng & đánh giá thực nghiệm: độ chính xác, latency, CPU/RAM/nhiệt, độ ổn định (Mục 8.4) | **Đang làm** — công cụ đo phía server xong (2026-12-05): `tools/resource_monitor.py` (CPU/RSS/nhiệt/xung nhịp/sụt áp → CSV, tóm tắt + độ dốc RAM), `duration_ms` cho `/api/log` (log JSONL + journal), lý do hủy phiên liveness + IoU + thời gian đã PASSED trong `identity_reset`, `analyze_biometric_log.py` có median/P95/P99 + `--csv`; 126 test OK. Baseline (2026-12-05): service ~140% CPU (trên 400%), hệ thống ~41%, RSS ~560 MB, 44 °C. Firmware `[TIME]`/`[HEALTH]` (PR #6, 2026-12-12). **Phiên đo 1–2 xong** (2026-12-12, Mục 8.4.8): latency đạt mục tiêu (`total` P95 2,2–2,3 s, server P95 ≤ 34 ms); vân tay khớp 16% (phiên 1, đặt ngón sai) → **92%** (phiên 2, đặt đúng; PR #7 ghi lý do từng lần đọc). Lần đọc 1 luôn trượt do chụp lúc ngón vừa chạm → firmware chờ ngón ép phẳng 300 ms (nhánh `feat/fingerprint-settle`), kiểm chứng ở phiên 3. **Còn lại:** `tools/eval_report.py`, chạy các phiên đo |
+| 9 | Đo đạc hiệu năng & đánh giá thực nghiệm: độ chính xác, latency, CPU/RAM/nhiệt, độ ổn định (Mục 8.4) | **Đang làm** — công cụ đo phía server xong (2026-12-05): `tools/resource_monitor.py` (CPU/RSS/nhiệt/xung nhịp/sụt áp → CSV, tóm tắt + độ dốc RAM), `duration_ms` cho `/api/log` (log JSONL + journal), lý do hủy phiên liveness + IoU + thời gian đã PASSED trong `identity_reset`, `analyze_biometric_log.py` có median/P95/P99 + `--csv`; 126 test OK. Baseline (2026-12-05): service ~140% CPU (trên 400%), hệ thống ~41%, RSS ~560 MB, 44 °C. Firmware `[TIME]`/`[HEALTH]` (PR #6, 2026-12-12). **Phiên đo 1–2 xong** (2026-12-12, Mục 8.4.8): latency đạt mục tiêu (`total` P95 2,2–2,3 s, server P95 ≤ 34 ms); vân tay khớp 16% (phiên 1, đặt ngón sai) → **92%** (phiên 2, đặt đúng; PR #7 ghi lý do từng lần đọc). Lần đọc 1 luôn trượt do chụp lúc ngón vừa chạm → firmware chờ ngón ép phẳng 300 ms (PR #8). Phiên 3–4: nguyên nhân gốc là mẫu đăng ký kém → đăng ký lại ID 1 → **14/14 khớp ngay lần đọc 1, `total` P95 1,5 s**; đăng ký cũng chờ 300 ms (nhánh `feat/enroll-settle`). **Còn lại:** `tools/eval_report.py`, chạy các phiên đo |
 
 Nguyên tắc: sửa từng bước nhỏ, đo số liệu thật trước khi đổi ngưỡng, không refactor lớn khi chưa xác minh luồng hiện tại.
 
@@ -560,7 +560,30 @@ Mục tiêu: có **số liệu đo thật, lặp lại được** cho 4 nhóm ch
 * **Phát hiện:** lần đọc 1 trượt 25/26 lượt (23 `not_found`, 2 `search_err` 0x17 — mã không có trong thư viện Adafruit), lần đọc 2 khớp 21/25. Nguyên nhân: ảnh dùng để phát hiện ngón tay được chụp lúc ngón vừa chạm (mới một phần vân tay) → mỗi lượt mất thêm ~700 ms cho một lần đọc vô ích (lượt duy nhất khớp ở lần 1 có `sensor=699` ms).
 * Kết luận: phiên 1 trượt chủ yếu do cách đặt ngón, không phải mẫu đăng ký kém → **không đăng ký thêm mẫu**.
 
-**Phiên 3 — kế hoạch:** firmware chờ `FINGER_SETTLE_MS = 300` ms rồi chụp lại ảnh trước lần đọc 1 (nhánh `feat/fingerprint-settle`; ngưỡng 60 và 3 lần đọc giữ nguyên). 20 lượt như phiên 2, có `resource_monitor`. Kỳ vọng: lần đọc 1 khớp đa số, `sensor` trung vị ~1,0 s, tỉ lệ khớp ≥ phiên 2. Không cải thiện → bỏ thay đổi.
+**Phiên 3 — 2026-12-12 22:10–22:18** (firmware PR #8: chờ `FINGER_SETTLE_MS = 300` ms rồi chụp lại trước lần đọc 1; mẫu ID 1 cũ). 31 lượt (seq 34–64; 33 lượt trước đó phần lớn không có mặt → loại). Dữ liệu: `logs/esp32_time_20261212_session3.csv`, `logs/resources_20261212_220636_session3.csv`.
+* Lần đọc 1 khớp 16/28 (phiên 2: 1/24) → giả thuyết "ảnh lúc vừa chạm luôn trượt" đúng. Nhưng `sensor` trung vị khi khớp 1358 ms (phiên 2: 1388) — **dự đoán ~1,0 s sai**: phần tốn nhất là AS608 chụp ảnh (~0,3–0,45 s/lần), không phải xử lý ảnh hỏng.
+* Khớp khi mặt `PASSED` chỉ 17/28 (61%): 6 lượt lần đọc 1 `low:52–58`, hai lần đọc lại sau đó đều `0x17` (5 lượt) hoặc `lifted`. Suy luận (chưa đối chiếu datasheet): `0x17` = ngón tay không di chuyển giữa hai lần chụp → đọc lại khi ngón nằm yên là vô ích, mỗi lần đặt ngón chỉ cho **một ảnh dùng được**.
+* Tài nguyên (12 phút): service TB 194% CPU, hệ thống 51%, nhiệt max 44,8 °C, không sụt áp; FPS khi có người 4,9; server P95 29 ms.
+
+**Phiên 4 — 2026-12-12 22:36–22:40** (cùng firmware PR #8; **xóa và đăng ký lại ID 1**, đặt ngón dứt khoát, đúng tư thế khi chấm công; không chạy `resource_monitor`). 14 lượt, mặt `PASSED` cả 14. Dữ liệu: `logs/esp32_time_20261212_session4.csv`.
+
+| Chỉ số | Phiên 2 | Phiên 3 | **Phiên 4** |
+|---|---|---|---|
+| Khớp khi mặt `PASSED` | 22/24 (92%) | 17/28 (61%) | **14/14 (100%)** |
+| Khớp ngay lần đọc 1 | 1/24 | 16/28 | **14/14** |
+| Confidence trung vị (min) | 93,5 (61) | ~84 (52) | **150,5 (85)** |
+| Lượt `low` (< 60) | 2 | 6 | **0** |
+| `sensor` trung vị | 1388 ms | 1358 ms | **1242 ms** |
+| `total` trung vị / P95 / max | 1586 / 2219 / 2309 ms | 1590 / 2991 / 3108 ms | **1437 / 1491 / 1532 ms** |
+
+**Kết luận vân tay:** nguyên nhân gốc là **mẫu đăng ký cũ kém** (ghép từ ảnh chụp lúc ngón vừa chạm), cộng cách đặt ngón (phiên 1). Giữ `FINGER_SETTLE_MS = 300` khi chấm công; **bỏ phương án "nhấc tay đặt lại"** (không cần khi mẫu tốt); ngưỡng 60 giữ nguyên. Đăng ký cũng chờ 300 ms trước mỗi lần chụp (nhánh `feat/enroll-settle`). Giới hạn: phiên 4 chỉ 14 lượt, 1 người, 1 buổi → nên lặp lại vào ngày khác (tay khô/ẩm) trước khi đưa vào báo cáo cuối.
+
+**Quy trình đăng ký vân tay (áp dụng cho mọi người dùng):**
+1. Đứng đúng tư thế khi chấm công (trước camera), dùng đúng ngón sẽ chấm công.
+2. Serial Monitor: `delete <id>` nếu đăng ký lại, `enroll <id>`; mỗi lần LCD báo "Dat ngon tay"/"Dat lai lan 2" thì **đặt dứt khoát, phẳng, bụng ngón (tâm vân) ở giữa kính**, không chạm nhẹ rồi mới ấn, không lướt ngón; giữ tới khi LCD đổi chữ.
+3. Hai lần đặt cùng một vị trí. Lỗi → làm lại `enroll <id>`.
+4. ID mới: thêm `<id>: "<person_id>"` vào `FINGERPRINT_PERSON_MAP` trong `config.py` rồi `sudo systemctl restart face-attendance` (nạp vào bảng `fingerprint_mappings`). Xóa hẳn một ID thì phải xóa cả dòng trong DB (bỏ khỏi `config.py` không đủ).
+5. Kiểm tra: quét thử 5 lần, `reads=match:…` ngay lần đọc 1 và confidence ≥ ~85; thấp hơn → đăng ký lại.
 
 ---
 

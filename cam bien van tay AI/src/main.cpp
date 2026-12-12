@@ -666,13 +666,20 @@ void checkFingerprint()
 
 // ===================== VÂN TAY: ĐĂNG KÝ =====================
 
+// Dùng khi đăng ký: thấy ngón tay thì đợi FINGER_SETTLE_MS cho ngón ép phẳng
+// rồi chụp lại (giống lúc chấm công), để mẫu không ghép từ ảnh lúc vừa chạm.
 bool waitForFingerImage(unsigned long timeoutMs)
 {
   unsigned long start = millis();
   while (millis() - start < timeoutMs)
   {
     if (finger.getImage() == FINGERPRINT_OK)
-      return true;
+    {
+      delay(FINGER_SETTLE_MS);
+      if (finger.getImage() == FINGERPRINT_OK)
+        return true;
+      // ngón đã nhấc ra trong lúc đợi: chờ lần đặt tiếp theo
+    }
     delay(50);
     serviceBackground();
   }
