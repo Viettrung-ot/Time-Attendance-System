@@ -96,6 +96,7 @@ const char pass[] = WIFI_PASSWORD;
 #define ENROLL_HOLD_MS 3000
 #define ENROLL_STEP_TIMEOUT_MS 15000
 #define IDLE_SCREEN_MS 4000
+#define HEALTH_LOG_MS 60000        // in dòng [HEALTH] (heap, RSSI) mỗi 60 s
 #define MIN_VALID_EPOCH 1700000000L // trước thời điểm này = chưa đồng bộ NTP
 
 // --- ĐỐI TƯỢNG ---
@@ -127,6 +128,8 @@ uint16_t lastSentId = 0xFFFF;
 unsigned long lastSentAt = 0;
 
 unsigned long buttonPressedAt = 0;
+unsigned long lastHealthLog = 0;
+uint32_t wifiDropCount = 0;      // số lần mất WiFi kể từ khi khởi động
 bool buttonFired = false;
 
 String serialLine;
@@ -145,6 +148,10 @@ struct PiResult
   String name;
   String reason;    // lý do khi 401
   bool idempotent;  // X-Idempotent-Replay: true
+  String eventId;   // để đối chiếu với log JSONL trên Pi
+  uint8_t attempts; // số lần POST đã thử
+  unsigned long resolveMs; // tổng thời gian tìm địa chỉ Pi (mDNS)
+  unsigned long postMs;    // thời gian POST lần cuối (gửi -> nhận xong phản hồi)
 };
 
 // ===================== LCD =====================
@@ -230,6 +237,8 @@ void maintainNetwork()
     lastWifiAttempt = millis();
   }
 #endif
+  if (!connected && wifiWasConnected)
+    wifiDropCount++;
   if (connected && !wifiWasConnected)
   {
     Serial.printf("[WiFi] Đã kết nối, IP ESP32: %s\n", WiFi.localIP().toString().c_str());
@@ -313,10 +322,11 @@ String hmacSha256Hex(const String &message)
 // Gửi một lần quét. Lỗi mạng -> gửi lại với CÙNG event_id, sequence mới.
 PiResult sendFingerprintEvent(uint16_t fingerId, uint16_t confidence)
 {
-  PiResult result = {-1, "", "", "", false};
+  PiResult result = {-1, "", "", "", false, "", 0, 0, 0};
 
   char eventId[32];
   snprintf(eventId, sizeof(eventId), "%.8s-%lu", bootId, (unsigned long)++scanCounter);
+  result.eventId = eventId;
 
   for (int attempt = 0; attempt < HTTP_ATTEMPTS; attempt++)
   {
@@ -325,7 +335,10 @@ PiResult sendFingerprintEvent(uint16_t fingerId, uint16_t confidence)
       result.httpCode = -1;
       break;
     }
+    result.attempts = attempt + 1;
+    unsigned long resolveStart = millis();
     IPAddress ip = resolvePi(attempt > 0);
+    result.resolveMs += millis() - resolveStart;
 
     time_t now = time(nullptr);
     struct tm local;
@@ -362,12 +375,14 @@ PiResult sendFingerprintEvent(uint16_t fingerId, uint16_t confidence)
 
     Serial.printf("[HTTP] POST %s:%d seq=%s event=%s id=%u\n",
                   ip.toString().c_str(), PI_PORT, seq.c_str(), eventId, fingerId);
+    unsigned long postStart = millis();
     int code = http.POST((uint8_t *)body, strlen(body));
     result.httpCode = code;
 
     if (code > 0) // server đã trả lời: không gửi lại
     {
       String response = http.getString();
+      result.postMs = millis() - postStart;
       result.idempotent = http.header("X-Idempotent-Replay") == "true";
       http.end();
       Serial.printf("[HTTP] %d %s%s\n", code, response.c_str(),
@@ -383,6 +398,7 @@ PiResult sendFingerprintEvent(uint16_t fingerId, uint16_t confidence)
       return result;
     }
 
+    result.postMs = millis() - postStart;
     Serial.printf("[HTTP] Lỗi mạng (%s), thử lại %d/%d\n",
                   HTTPClient::errorToString(code).c_str(), attempt + 1, HTTP_ATTEMPTS);
     http.end();
@@ -505,8 +521,32 @@ bool waitFingerRemoved(unsigned long timeoutMs)
   return false;
 }
 
+// Một dòng [TIME] cho mỗi lần quét, để đo độ trễ (Plan Mục 8.4):
+//   sensor  = chụp ảnh + so khớp trên AS608 (kể cả đọc lại)
+//   resolve = tìm địa chỉ Pi (mDNS; ~0 khi đã biết)
+//   post    = POST /api/log lần cuối, gửi -> nhận xong phản hồi
+//   http    = cả hàm gửi, gồm ký HMAC, các lần thử lại và chờ giữa chúng
+//   total   = từ lúc có ảnh ngón tay đến lúc LCD hiện kết quả
+void logScanTiming(uint16_t id, unsigned long sensorMs, const PiResult *r,
+                   unsigned long httpMs, unsigned long totalMs, const char *localStatus)
+{
+  if (r == nullptr)
+  {
+    Serial.printf("[TIME] event=- id=%u sensor=%lu resolve=0 post=0 http=0 total=%lu "
+                  "tries=0 code=0 status=%s\n",
+                  id, sensorMs, totalMs, localStatus);
+    return;
+  }
+  Serial.printf("[TIME] event=%s id=%u sensor=%lu resolve=%lu post=%lu http=%lu total=%lu "
+                "tries=%u code=%d status=%s\n",
+                r->eventId.c_str(), id, sensorMs, r->resolveMs, r->postMs, httpMs, totalMs,
+                r->attempts, r->httpCode,
+                r->status.length() ? r->status.c_str() : (r->httpCode > 0 ? "-" : "network_error"));
+}
+
 void checkFingerprint()
 {
+  unsigned long scanStart = millis();
   uint8_t p = finger.getImage();
   if (p != FINGERPRINT_OK)
     return; // không có ngón tay hoặc ảnh lỗi
@@ -517,10 +557,12 @@ void checkFingerprint()
   FingerprintAuth auth = authenticateFingerprint(p);
   uint16_t id = auth.isValid ? auth.id : 0; // 0 = không khớp
   uint16_t confidence = auth.isValid ? auth.confidence : 0;
+  unsigned long sensorMs = millis() - scanStart;
 
   if (id == lastSentId && millis() - lastSentAt < SAME_ID_COOLDOWN_MS)
   {
     lcdShow("Vua quet xong", "Vui long cho", 2000);
+    logScanTiming(id, sensorMs, nullptr, 0, millis() - scanStart, "local_cooldown");
     waitFingerRemoved(3000);
     return;
   }
@@ -528,20 +570,25 @@ void checkFingerprint()
   {
     // Không có giờ đúng thì chữ ký sẽ bị Pi từ chối (lệch > 30 s).
     lcdShow("Chua dong bo gio", "Kiem tra NTP", 3000);
+    logScanTiming(id, sensorMs, nullptr, 0, millis() - scanStart, "local_no_time");
     waitFingerRemoved(3000);
     return;
   }
   if (!WiFi.isConnected())
   {
     lcdShow("Mat WiFi", "Dang ket noi lai", 3000);
+    logScanTiming(id, sensorMs, nullptr, 0, millis() - scanStart, "local_no_wifi");
     waitFingerRemoved(3000);
     return;
   }
 
   lcdShow(auth.isValid ? String("Van tay ID ") + String(id) : String("Van tay la"),
           "Dang gui Pi...", 10000);
+  unsigned long httpStart = millis();
   PiResult result = sendFingerprintEvent(id, confidence);
+  unsigned long httpMs = millis() - httpStart;
   showPiResult(result);
+  logScanTiming(id, sensorMs, &result, httpMs, millis() - scanStart, nullptr);
   publishStatusToEra(result);
 
   lastSentId = id;
@@ -689,7 +736,7 @@ void printHelp()
   Serial.println("  enroll <id>   đăng ký vào ID cụ thể (1..127); gõ mỗi số <id> cũng được");
   Serial.println("  delete <id>   xóa mẫu vân tay");
   Serial.println("  list          liệt kê ID đã có mẫu");
-  Serial.println("  status        WiFi / Pi / NTP / boot id");
+  Serial.println("  status        WiFi / Pi / NTP / boot id / heap");
   Serial.println("Không có laptop: giữ nút BOOT 3 giây để đăng ký vào ID trống.");
 }
 
@@ -707,6 +754,24 @@ void printStatus()
   Serial.printf("Gio: %s (%s)\n", clock, timeValid() ? "da dong bo" : "CHUA dong bo NTP");
   Serial.printf("Device: %s  boot: %s  sequence: %lu\n", DEVICE_ID, bootId, (unsigned long)sequenceCounter);
   Serial.printf("AS608: %u mau  ERa: %s\n", finger.templateCount, USE_ERA ? "bat" : "tat");
+  Serial.printf("Heap: free %u  min %u  max block %u  uptime %lu s  mat WiFi %lu lan\n",
+                ESP.getFreeHeap(), ESP.getMinFreeHeap(), ESP.getMaxAllocHeap(),
+                millis() / 1000, (unsigned long)wifiDropCount);
+}
+
+// Dòng [HEALTH] định kỳ để theo dõi độ ổn định khi chạy dài (Plan Mục 8.4):
+// min_heap giảm dần theo thời gian = rò bộ nhớ.
+void logHealth()
+{
+  if (millis() - lastHealthLog < HEALTH_LOG_MS)
+    return;
+  lastHealthLog = millis();
+  Serial.printf("[HEALTH] up=%lu heap=%u min_heap=%u max_block=%u rssi=%d wifi=%s drops=%lu "
+                "scans=%lu seq=%lu ntp=%s\n",
+                millis() / 1000, ESP.getFreeHeap(), ESP.getMinFreeHeap(), ESP.getMaxAllocHeap(),
+                WiFi.isConnected() ? WiFi.RSSI() : 0, WiFi.isConnected() ? "ok" : "down",
+                (unsigned long)wifiDropCount, (unsigned long)scanCounter,
+                (unsigned long)sequenceCounter, timeValid() ? "ok" : "no");
 }
 
 bool isNumber(const String &s)
@@ -909,4 +974,5 @@ void loop()
     checkFingerprint();
   }
   updateIdleLcd();
+  logHealth();
 }
