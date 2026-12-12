@@ -27,7 +27,7 @@ Tài liệu này là thiết kế kỹ thuật chốt phương án thi công (Fi
 | 7 | Nghiệm thu thực địa PAD + 2FA (Mục 8.2) | Chưa làm — 2FA đúng người đã đạt 1 lần (2026-11-28) |
 | 8 | Kiểm thử hệ thống toàn diện trên mô hình thực tế: phần cứng → mạng → firmware → server → DB → dashboard (Mục 8.3) | Chưa làm — chạy sau Step 5b; dùng làm nghiệm thu cuối trước demo/báo cáo |
 | 10 | Xuất báo cáo chấm công ra Excel (.xlsx) từ dashboard + dòng lệnh (Mục 9) | **Code xong** (2026-12-05): `services/export_service.py` (XlsxWriter), `GET /api/export/attendance.xlsx` + `GET /api/persons`, khối "Xuất Excel" trên dashboard, `tools/export_excel.py`, `WORK_START`; 20 test mới (tổng 117 OK). Đo trên Pi khi service đang chạy: 1.000 bản ghi 0.42 s, 10.000 bản ghi 4.0 s (mục tiêu 3 s **chưa đạt** ở 10.000; dữ liệu thực tế ~1.000 bản ghi/tháng). Đã thử trên dashboard (2026-12-05, 2 lần xuất từ máy Windows, có dòng log). Ảnh hưởng FPS: 10 lần xuất liên tiếp dữ liệu thật (10 bản ghi + 257 sự kiện, ~80 ms/lần) → FPS 7.1 → 5.9 trong ~1 s rồi về 7.2. **Còn lại:** xác nhận mở file trên Excel/LibreOffice (TC F5) |
-| 9 | Đo đạc hiệu năng & đánh giá thực nghiệm: độ chính xác, latency, CPU/RAM/nhiệt, độ ổn định (Mục 8.4) | **Đang làm** — công cụ đo phía server xong (2026-12-05): `tools/resource_monitor.py` (CPU/RSS/nhiệt/xung nhịp/sụt áp → CSV, tóm tắt + độ dốc RAM), `duration_ms` cho `/api/log` (log JSONL + journal), lý do hủy phiên liveness + IoU + thời gian đã PASSED trong `identity_reset`, `analyze_biometric_log.py` có median/P95/P99 + `--csv`; 126 test OK. Baseline (2026-12-05): service ~140% CPU (trên 400%), hệ thống ~41%, RSS ~560 MB, 44 °C. Firmware `[TIME]`/`[HEALTH]` (2026-12-12, build OK cả `env:local` và `env:era`, chờ nạp lại ESP32). **Còn lại:** `tools/eval_report.py`, chạy các phiên đo |
+| 9 | Đo đạc hiệu năng & đánh giá thực nghiệm: độ chính xác, latency, CPU/RAM/nhiệt, độ ổn định (Mục 8.4) | **Đang làm** — công cụ đo phía server xong (2026-12-05): `tools/resource_monitor.py` (CPU/RSS/nhiệt/xung nhịp/sụt áp → CSV, tóm tắt + độ dốc RAM), `duration_ms` cho `/api/log` (log JSONL + journal), lý do hủy phiên liveness + IoU + thời gian đã PASSED trong `identity_reset`, `analyze_biometric_log.py` có median/P95/P99 + `--csv`; 126 test OK. Baseline (2026-12-05): service ~140% CPU (trên 400%), hệ thống ~41%, RSS ~560 MB, 44 °C. Firmware `[TIME]`/`[HEALTH]` (PR #6, 2026-12-12). **Phiên đo 1 xong** (2026-12-12, Mục 8.4.8): latency đạt mục tiêu (`total` P95 2,3 s, server P95 34 ms); **vân tay chỉ khớp 16%** → firmware ghi lý do từng lần đọc AS608 (nhánh `feat/fingerprint-read-reasons`), phiên 2 chạy lại 20 lượt. **Còn lại:** `tools/eval_report.py`, chạy các phiên đo |
 
 Nguyên tắc: sửa từng bước nhỏ, đo số liệu thật trước khi đổi ngưỡng, không refactor lớn khi chưa xác minh luồng hiện tại.
 
@@ -487,10 +487,10 @@ Mục tiêu: có **số liệu đo thật, lặp lại được** cho 4 nhóm ch
 | Chặng | Nơi đo | Hiện có? | Mục tiêu đề xuất |
 |---|---|---|---|
 | Xử lý một frame: detector / recognition / liveness / tổng; FPS | event `perf` trong JSONL | Có | FPS ≥ 5; liveness ≤ 35 ms (Mục 1.2) |
-| ESP32: đặt ngón → AS608 trả kết quả tìm kiếm | Serial (`millis()`) | **Chưa** | ghi nhận |
-| ESP32: thời gian khứ hồi HTTP `/api/log` (gồm mDNS lần đầu) | Serial | **Chưa** | P95 ≤ 300 ms |
-| Server: xử lý `/api/log` (HMAC + transaction SQLite) | event `api_log` thêm `duration_ms` | **Chưa** | P95 ≤ 100 ms |
-| Đặt ngón → LCD có kết quả | Serial + quay video | **Chưa** | P95 ≤ 3 s (TC G1) |
+| ESP32: đặt ngón → AS608 trả kết quả tìm kiếm | Serial `[TIME] sensor=` | Có | ghi nhận |
+| ESP32: thời gian khứ hồi HTTP `/api/log` (gồm mDNS lần đầu) | Serial `[TIME] post=` / `resolve=` | Có | P95 ≤ 300 ms |
+| Server: xử lý `/api/log` (HMAC + transaction SQLite) | event `api_log` → `duration_ms` | Có | P95 ≤ 100 ms |
+| Đặt ngón → LCD có kết quả | Serial `[TIME] total=` (+ quay video nếu cần) | Có | P95 ≤ 3 s (TC G1) |
 | Bước vào khung hình → `PASSED` → LCD OK | JSONL + quay video | Một phần | P95 ≤ 15 s (TC G2) |
 | Độ trễ stream MJPEG lên dashboard | chụp đồng hồ trên màn hình cùng stream | **Chưa** | ghi nhận |
 | Tải: 500 request `/api/log` song song stream (8.1 mục 5) | `esp32_simulator.py` | Chưa | P99 ≤ 350 ms |
@@ -520,6 +520,29 @@ Mục tiêu: có **số liệu đo thật, lặp lại được** cho 4 nhóm ch
 * Bảng tổng hợp: chỉ số | giá trị đo (n, TB, P95, CI 95%) | mục tiêu | Đạt/Không đạt.
 * Biểu đồ: phân bố latency theo chặng, CPU/RAM/nhiệt theo thời gian trong soak test, ROC/DET nhận diện, phân bố `confidence` vân tay.
 * Phân tích: nút thắt (hiện là detector YOLO ~323 ms/frame), so sánh trước/sau mỗi tối ưu, giới hạn của phép đo (ít người tham gia, một môi trường), rủi ro tồn dư (video replay — Mục 1.1).
+
+#### 8.4.8. Kết quả các phiên đo
+
+**Phiên 1 — 2026-12-12 20:22–20:31** (app commit `bb00e9e`, firmware PR #6, 1 người, phòng trong nhà, đèn trần). 43 lượt quét gửi lên Pi + 1 lượt ESP32 tự chặn (cooldown). Dữ liệu: `logs/esp32_time_20261212_session1.csv` (chép tay từ Serial), `logs/resources_20261212_202224_session1.csv`, `logs/biometric_20261212_182729.jsonl`.
+
+| Chỉ số | n | Trung vị | P95 | Max | Mục tiêu | Đánh giá |
+|---|---|---|---|---|---|---|
+| AS608 `sensor` (đặt ngón → kết quả tìm kiếm, gồm đọc lại) | 43 | 1567 ms | 2104 ms | 2171 ms | ghi nhận | chiếm ~89% `total` |
+| ESP32 `post` (khứ hồi HTTP) | 43 | 62 ms | 79 ms | 89 ms | P95 ≤ 300 ms | Đạt |
+| Server `duration_ms` | 43 | 17 ms | 34 ms | 51 ms | P95 ≤ 100 ms | Đạt |
+| Đặt ngón → LCD (`total`) | 43 | 1761 ms | 2294 ms | 2381 ms | P95 ≤ 3 s | Đạt |
+| Khóa phiên → `PASSED` (chớp mắt) | 25 | 3,5 s | 10,9 s | 11,3 s | (TC G2 ≤ 15 s gồm cả bước vào khung) | Đạt sơ bộ |
+| FPS khi có người (không người: 7,2) | 106 | 4,9 | — | min 3,9 | ≥ 5 | **Không đạt** (sát ngưỡng) |
+| detector / recognition / liveness ms | 106 | 308 / 83 / 47 | 316 / 86 / 58 | — | liveness ≤ 35 ms | liveness **không đạt** |
+| CPU service / hệ thống (trên 400% / 100%) | 295 mẫu | TB 200% / 56% | 216% / 60% | 221% / 70% | hệ thống ≤ 80% | Đạt |
+| Nhiệt CPU / sụt áp | 295 | TB 42 °C | 43 °C | 44 °C | < 80 °C, không sụt áp | Đạt |
+| ESP32 heap trống / thấp nhất | 10 dòng `[HEALTH]` | 232 KB / 226 KB | — | — | không giảm dần | Đạt (phiên ngắn) |
+
+**Độ chính xác vân tay (phát hiện chính):** chỉ 7/43 lượt khớp (16%); trong 32 lượt có mặt đã `PASSED` chỉ 6 lượt khớp (19%) → tỉ lệ từ chối người thật (FRR) ~81–84%, trái với 11/11 ngày 2026-11-30. Confidence khi khớp 54–149 (trung vị ~79; 1 lượt 54 < 60 bị bỏ — **không hạ ngưỡng**). Nhiều lượt chỉ 1/3 lần đọc tới bước tìm kiếm → 2 lần còn lại hỏng ở chụp ảnh / trích đặc trưng mà firmware chưa ghi lý do. Nhận định của người dùng: do đặt ngón chưa đúng vị trí đăng ký. **Hành động:** firmware ghi lý do từng lần đọc (`[AUTH] Lần i/3`, `[TIME] … reads=`), không đăng ký thêm mẫu; phiên 2 chạy lại 20 lượt với đặt ngón đúng.
+
+**Mặt + 2FA:** similarity 0.78–0.89 ở mọi lượt có mặt; mọi quyết định 2FA đúng (vân tay trượt → `fingerprint_no_match`; vân tay khớp nhưng không có mặt → `liveness_not_passed`; không bản ghi sai). Phiên liveness bị hủy 85 lần (59 `iou_jump`, 20 `no_face`, 4 `session_cap`, 2 `challenge_timeout`); 18 lần `iou_jump` xảy ra khi đã `PASSED` (phải chớp lại) nhưng **không lượt nào bị từ chối vì lý do này** — tồn đọng IoU (Step 3) chưa phải nút thắt.
+
+**Phiên 2 — kế hoạch:** 20 lượt, đặt ngón đúng vị trí và giữ tới khi LCD đổi chữ, firmware có `reads=`; so tỉ lệ khớp, `sensor` ms và phân bố lý do đọc lỗi với phiên 1. Lưu log Serial bằng `log2file` và chép lên Pi (`scp`) thay vì chép tay.
 
 ---
 

@@ -139,6 +139,7 @@ struct FingerprintAuth
   uint16_t id;
   uint16_t confidence;
   bool isValid;
+  char reads[64]; // kết quả từng lần đọc, vd "messy,not_found,match:87"
 };
 
 struct PiResult
@@ -470,9 +471,42 @@ void publishStatusToEra(const PiResult &r)
 
 // ===================== VÂN TAY: KIỂM TRA =====================
 
+// Tên ngắn cho mã lỗi AS608, để log [AUTH]/[TIME] phân biệt được
+// "ảnh xấu do đặt ngón" với "ảnh tốt nhưng không khớp mẫu".
+const char *imageReason(uint8_t code)
+{
+  switch (code)
+  {
+  case FINGERPRINT_NOFINGER: return "lifted";        // ngón tay đã nhấc ra
+  case FINGERPRINT_IMAGEFAIL: return "image_fail";   // chụp ảnh lỗi
+  case FINGERPRINT_PACKETRECIEVEERR: return "comm_err";
+  default: return "image_err";
+  }
+}
+
+const char *featureReason(uint8_t code)
+{
+  switch (code)
+  {
+  case FINGERPRINT_IMAGEMESS: return "messy";        // ảnh nhòe / quá ướt / quá khô
+  case FINGERPRINT_FEATUREFAIL: return "few_features"; // ít đặc trưng (đặt lệch, chạm ít)
+  case FINGERPRINT_INVALIDIMAGE: return "invalid_image";
+  case FINGERPRINT_PACKETRECIEVEERR: return "comm_err";
+  default: return "feature_err";
+  }
+}
+
+void appendRead(FingerprintAuth &auth, const char *text)
+{
+  size_t used = strlen(auth.reads);
+  if (used + 1 >= sizeof(auth.reads))
+    return;
+  snprintf(auth.reads + used, sizeof(auth.reads) - used, "%s%s", used ? "," : "", text);
+}
+
 FingerprintAuth authenticateFingerprint(uint8_t initialImageStatus)
 {
-  FingerprintAuth result = {0, 0, false};
+  FingerprintAuth result = {0, 0, false, ""};
   uint8_t p = initialImageStatus;
 
   for (int attempt = 1; attempt <= MAX_RETRY_ATTEMPTS; attempt++)
@@ -483,26 +517,51 @@ FingerprintAuth authenticateFingerprint(uint8_t initialImageStatus)
       p = finger.getImage();
     }
     if (p != FINGERPRINT_OK)
+    {
+      Serial.printf("[AUTH] Lần %d/%d: chụp ảnh lỗi %s (0x%02X)\n",
+                    attempt, MAX_RETRY_ATTEMPTS, imageReason(p), p);
+      appendRead(result, imageReason(p));
       continue;
-    if (finger.image2Tz() != FINGERPRINT_OK)
+    }
+    p = finger.image2Tz();
+    if (p != FINGERPRINT_OK)
+    {
+      Serial.printf("[AUTH] Lần %d/%d: ảnh không dùng được %s (0x%02X)\n",
+                    attempt, MAX_RETRY_ATTEMPTS, featureReason(p), p);
+      appendRead(result, featureReason(p));
       continue;
+    }
 
     p = finger.fingerFastSearch();
+    char item[24];
     if (p == FINGERPRINT_OK)
     {
-      Serial.printf("[AUTH] Khớp ID %d, confidence %d\n", finger.fingerID, finger.confidence);
       if (finger.confidence >= CONFIDENCE_THRESHOLD)
       {
+        Serial.printf("[AUTH] Lần %d/%d: khớp ID %d, confidence %d\n",
+                      attempt, MAX_RETRY_ATTEMPTS, finger.fingerID, finger.confidence);
+        snprintf(item, sizeof(item), "match:%u", finger.confidence);
+        appendRead(result, item);
         result.id = finger.fingerID;
         result.confidence = finger.confidence;
         result.isValid = true;
         return result;
       }
-      Serial.printf("[AUTH] Bỏ qua: confidence %d < %d\n", finger.confidence, CONFIDENCE_THRESHOLD);
+      Serial.printf("[AUTH] Lần %d/%d: bỏ qua ID %d, confidence %d < %d\n", attempt,
+                    MAX_RETRY_ATTEMPTS, finger.fingerID, finger.confidence, CONFIDENCE_THRESHOLD);
+      snprintf(item, sizeof(item), "low:%u", finger.confidence);
+      appendRead(result, item);
+    }
+    else if (p == FINGERPRINT_NOTFOUND)
+    {
+      Serial.printf("[AUTH] Lần %d/%d: ảnh tốt nhưng không khớp mẫu nào\n",
+                    attempt, MAX_RETRY_ATTEMPTS);
+      appendRead(result, "not_found");
     }
     else
     {
-      Serial.println("[AUTH] Không tìm thấy trong bộ nhớ AS608");
+      Serial.printf("[AUTH] Lần %d/%d: lỗi tìm kiếm 0x%02X\n", attempt, MAX_RETRY_ATTEMPTS, p);
+      appendRead(result, "search_err");
     }
   }
   return result;
@@ -527,21 +586,24 @@ bool waitFingerRemoved(unsigned long timeoutMs)
 //   post    = POST /api/log lần cuối, gửi -> nhận xong phản hồi
 //   http    = cả hàm gửi, gồm ký HMAC, các lần thử lại và chờ giữa chúng
 //   total   = từ lúc có ảnh ngón tay đến lúc LCD hiện kết quả
+//   reads   = kết quả từng lần đọc AS608 (lifted / messy / few_features / not_found / low:c / match:c)
 void logScanTiming(uint16_t id, unsigned long sensorMs, const PiResult *r,
-                   unsigned long httpMs, unsigned long totalMs, const char *localStatus)
+                   unsigned long httpMs, unsigned long totalMs, const char *localStatus,
+                   const char *reads)
 {
   if (r == nullptr)
   {
     Serial.printf("[TIME] event=- id=%u sensor=%lu resolve=0 post=0 http=0 total=%lu "
-                  "tries=0 code=0 status=%s\n",
-                  id, sensorMs, totalMs, localStatus);
+                  "tries=0 code=0 status=%s reads=%s\n",
+                  id, sensorMs, totalMs, localStatus, reads);
     return;
   }
   Serial.printf("[TIME] event=%s id=%u sensor=%lu resolve=%lu post=%lu http=%lu total=%lu "
-                "tries=%u code=%d status=%s\n",
+                "tries=%u code=%d status=%s reads=%s\n",
                 r->eventId.c_str(), id, sensorMs, r->resolveMs, r->postMs, httpMs, totalMs,
                 r->attempts, r->httpCode,
-                r->status.length() ? r->status.c_str() : (r->httpCode > 0 ? "-" : "network_error"));
+                r->status.length() ? r->status.c_str() : (r->httpCode > 0 ? "-" : "network_error"),
+                reads);
 }
 
 void checkFingerprint()
@@ -562,7 +624,7 @@ void checkFingerprint()
   if (id == lastSentId && millis() - lastSentAt < SAME_ID_COOLDOWN_MS)
   {
     lcdShow("Vua quet xong", "Vui long cho", 2000);
-    logScanTiming(id, sensorMs, nullptr, 0, millis() - scanStart, "local_cooldown");
+    logScanTiming(id, sensorMs, nullptr, 0, millis() - scanStart, "local_cooldown", auth.reads);
     waitFingerRemoved(3000);
     return;
   }
@@ -570,14 +632,14 @@ void checkFingerprint()
   {
     // Không có giờ đúng thì chữ ký sẽ bị Pi từ chối (lệch > 30 s).
     lcdShow("Chua dong bo gio", "Kiem tra NTP", 3000);
-    logScanTiming(id, sensorMs, nullptr, 0, millis() - scanStart, "local_no_time");
+    logScanTiming(id, sensorMs, nullptr, 0, millis() - scanStart, "local_no_time", auth.reads);
     waitFingerRemoved(3000);
     return;
   }
   if (!WiFi.isConnected())
   {
     lcdShow("Mat WiFi", "Dang ket noi lai", 3000);
-    logScanTiming(id, sensorMs, nullptr, 0, millis() - scanStart, "local_no_wifi");
+    logScanTiming(id, sensorMs, nullptr, 0, millis() - scanStart, "local_no_wifi", auth.reads);
     waitFingerRemoved(3000);
     return;
   }
@@ -588,7 +650,7 @@ void checkFingerprint()
   PiResult result = sendFingerprintEvent(id, confidence);
   unsigned long httpMs = millis() - httpStart;
   showPiResult(result);
-  logScanTiming(id, sensorMs, &result, httpMs, millis() - scanStart, nullptr);
+  logScanTiming(id, sensorMs, &result, httpMs, millis() - scanStart, nullptr, auth.reads);
   publishStatusToEra(result);
 
   lastSentId = id;
