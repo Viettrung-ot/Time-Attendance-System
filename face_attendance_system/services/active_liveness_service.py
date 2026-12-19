@@ -77,14 +77,16 @@ class ActiveLivenessService:
 
         self.min_face_width = int(min_face_width)
 
-        if eye_cascade_path is None:
-            eye_cascade_path = (
-                cv2.data.haarcascades + "haarcascade_eye_tree_eyeglasses.xml"
-            )
-
-        self.eye_cascade = cv2.CascadeClassifier(str(eye_cascade_path))
-        if self.eye_cascade.empty():
-            raise RuntimeError(f"Failed to load eye cascade: {eye_cascade_path}")
+        # The Haar eye cascade is only needed without an estimator.
+        self.eye_cascade = None
+        if eye_state_estimator is None:
+            if eye_cascade_path is None:
+                eye_cascade_path = (
+                    cv2.data.haarcascades + "haarcascade_eye_tree_eyeglasses.xml"
+                )
+            self.eye_cascade = cv2.CascadeClassifier(str(eye_cascade_path))
+            if self.eye_cascade.empty():
+                raise RuntimeError(f"Failed to load eye cascade: {eye_cascade_path}")
 
         self.lock = threading.Lock()
         self._last_box = None

@@ -69,7 +69,10 @@
 #ifndef NTP_SERVER_2
 #define NTP_SERVER_2 "time.google.com"
 #endif
-#define NTP_SERVER_3 PI_FALLBACK_IP // Pi làm NTP server khi không có internet
+// Chỉ có tác dụng nếu Pi bật chế độ NTP server (chrony "allow"); mặc định Pi
+// KHÔNG phát giờ. Pi không có RTC nên khi mất internet cả hai đều không có giờ
+// đúng -> ESP32 báo local_no_time và từ chối quét (an toàn). Cần module RTC.
+#define NTP_SERVER_3 PI_FALLBACK_IP
 
 static_assert(sizeof(DEVICE_SECRET) - 1 >= 32,
               "DEVICE_SECRET quá ngắn: dán chuỗi 64 ký tự hex từ esp32_simulator.py init");

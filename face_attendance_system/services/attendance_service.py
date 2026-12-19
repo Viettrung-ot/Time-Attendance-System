@@ -36,6 +36,20 @@ class ReplayError(Exception):
         self.reason = reason
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """``with connect() as c:`` commits (or rolls back) and then closes.
+
+    The plain sqlite3 context manager only ends the transaction and leaves
+    the connection open until garbage collection.
+    """
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 class AttendanceService:
     def __init__(self, db_path, fingerprint_person_map, cooldown_seconds=60):
         self.db_path = Path(db_path)
@@ -48,7 +62,9 @@ class AttendanceService:
         self.seed_defaults()
 
     def connect(self):
-        connection = sqlite3.connect(self.db_path, timeout=5.0)
+        connection = sqlite3.connect(
+            self.db_path, timeout=5.0, factory=_ClosingConnection
+        )
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 5000")
         return connection
@@ -427,10 +443,6 @@ class AttendanceService:
     # ------------------------------------------------------------------
     # Dashboard queries
     # ------------------------------------------------------------------
-    def get_person_id_by_fingerprint_id(self, fingerprint_id):
-        with self.connect() as connection:
-            return self._person_for_fingerprint(connection, fingerprint_id)
-
     def get_persons(self):
         with self.connect_rows() as connection:
             return [

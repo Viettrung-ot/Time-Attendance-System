@@ -137,11 +137,6 @@ def resolve_cascade_path():
         "/usr/share/opencv4/haarcascades/haarcascade_frontalface_default.xml",
         "/usr/share/opencv/haarcascades/haarcascade_frontalface_default.xml",
         os.path.join(os.path.dirname(cv2.__file__), "data", "haarcascade_frontalface_default.xml"),
-        os.path.join(
-            os.path.dirname(cv2.__file__),
-            "data",
-            "haarcascade_frontalface_default.xml",
-        ),
     ]
 
     for path in candidates:

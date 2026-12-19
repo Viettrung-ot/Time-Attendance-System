@@ -327,7 +327,13 @@ Hiện trạng (2026-11-28): app chạy tay qua SSH (`./.venv/bin/python app.py`
   * Cấu hình tham số Anti-Spoofing và IoU threshold.
   * Dọn dẹp code thừa trong `resolve_cascade_path()`.
 * **[MODIFY] `utils/time_utils.py`**: Triển khai các hàm tiện ích tạo range query ISO-8601.
-* **[RETAIN/VERIFY] `camera_pi.py`**: Kiểm tra rà soát toàn bộ dự án trước khi lưu trữ hoặc xóa.
+* **[ĐÃ XÓA 2026-12-20] `camera_pi.py`**: prototype cũ, rà soát xác nhận không module nào dùng (nhánh `chore/codebase-cleanup`).
+
+### 7.1. Rà soát codebase 2026-12-20 (nhánh `chore/codebase-cleanup`)
+* **Đã dọn (không đổi hành vi):** xóa code chết trong `FrameProcessorService` (`record_attendance` / `should_record_attendance`, di sản trước 2FA), `IdentityStateService.is_recent`, `AttendanceService.get_person_id_by_fingerprint_id`, `camera_pi.py`; `with connect()` nay đóng kết nối SQLite; eye cascade Haar chỉ nạp khi không dùng MediaPipe; luồng MJPEG kết thúc khi dừng app (trước đây quay vòng); bỏ đường dẫn cascade trùng trong `config.py`.
+* **Tồn đọng — YOLO nhận ảnh đảo kênh màu:** camera trả RGB nhưng Ultralytics coi mảng numpy là BGR và tự đảo (`predictor.py`: `im[..., ::-1]`), nên detector đang thấy ảnh đỏ ↔ xanh. Vẫn phát hiện được mặt; ngưỡng `MIN_FACE_CONFIDENCE_FOR_RECOGNITION` và số đo Chương 4 đều đo trong điều kiện này. Sửa một dòng (`frame_rgb[..., ::-1]` trong `YoloFaceDetector.detect`) **sau khi đo A/B** phân bố face conf trước/sau với người thật (nguyên tắc đo trước khi đổi).
+* **Giới hạn — không có giờ khi mất internet:** Pi không bật NTP server (chrony không có `allow`) và không có RTC, nên `NTP_SERVER_3` của firmware không có tác dụng; mất internet → ESP32 `local_no_time`, từ chối mọi lượt quét (fail-closed, không ghi sai). Hướng phát triển: module RTC DS3231 cho Pi.
+* **Giữ nguyên có chủ đích:** `services/anti_spoofing_service.py` + `crop_face_scaled` (Mục 2.2, nghiên cứu); `IdentityStateService` dùng `time.time()` (dashboard hiển thị giờ thật; đổi sang monotonic cần trường mới — chỉ ảnh hưởng khi đồng hồ bị chỉnh lùi).
 
 ---
 

@@ -38,7 +38,7 @@ class IdentityStateServiceTests(unittest.TestCase):
         self.assertEqual(current["person_id"], "unknown")
         self.assertFalse(current["matched"])
         self.assertIsNone(current["updated_at"])
-        self.assertFalse(service.is_recent(10))
+        self.assertFalse(service.get_attendance_snapshot(10).is_valid)
 
     def test_valid_snapshot_for_live_matched_face(self):
         service = IdentityStateService()

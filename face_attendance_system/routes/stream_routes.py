@@ -88,6 +88,11 @@ def generate_frames(frame_processor):
     while True:
         sequence, jpeg = frame_processor.wait_for_frame(last_sequence)
 
+        # wait_for_frame returns at once after stop(): end the stream
+        # instead of spinning until the process exits.
+        if frame_processor.stop_event.is_set():
+            return
+
         if jpeg is None:
             continue
 
