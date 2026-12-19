@@ -16,7 +16,6 @@ from config import (
     FACE_CROP_SIZE,
     STABLE_ID_WINDOW,
     STABLE_ID_THRESHOLD,
-    ATTENDANCE_COOLDOWN_SECONDS,
     PERF_LOG_INTERVAL_SECONDS,
     )
 from services.biometric_log_service import NullLogger
@@ -44,7 +43,7 @@ class FrameProcessorService:
         event_logger=None,
     ):
         if detector_every_n_frames < 1:
-            raise ValueError("detector_every_n_frames must be > 1")
+            raise ValueError("detector_every_n_frames must be >= 1")
 
         self.camera_service = camera_service
         self.detector_service = detector_service
@@ -57,7 +56,6 @@ class FrameProcessorService:
         self.identity_state_service = identity_state_service
         self.active_liveness_service = active_liveness_service
         self.identity_history = deque(maxlen=STABLE_ID_WINDOW)
-        self.last_attendance_times = {}
 
         self.stop_event = threading.Event()
         self.condition = threading.Condition()
@@ -135,36 +133,6 @@ class FrameProcessorService:
                 for key, value in self.performance.items()
             },
         )
-
-    def should_record_attendance(self, person_id):
-        current_time = time.monotonic()
-        last_time = self.last_attendance_times.get(person_id)
-
-        if last_time is not None:
-            elapsed = current_time - last_time
-
-            if elapsed < ATTENDANCE_COOLDOWN_SECONDS:
-                return False
-
-        self.last_attendance_times[person_id] = current_time
-        return True
-
-    def record_attendance(self, recognition_result):
-        if recognition_result is None:
-            return
-
-        if not recognition_result["matched"]:
-            return
-
-        person_id = recognition_result["person_id"]
-
-        if person_id == "unknown":
-            return
-
-        if not self.should_record_attendance(person_id):
-            return
-
-        return
 
     def vote_state(self):
         """(person_id, matched) of the current vote, without adding a vote.
@@ -572,9 +540,6 @@ class FrameProcessorService:
                     track_id=self._liveness_epoch,
                     liveness_passed_at=self.session_passed_at,
                 )
-
-            if published:
-                self.record_attendance(stable_result)
 
         self.latest_recognition_results = recognition_results
 

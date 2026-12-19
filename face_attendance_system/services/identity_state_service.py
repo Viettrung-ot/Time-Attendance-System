@@ -94,13 +94,6 @@ class IdentityStateService:
                 "session_id": self.session_id,
             }
 
-    def is_recent(self, max_age_seconds):
-        with self.lock:
-            if self.updated_at is None:
-                return False
-
-            return time.time() - self.updated_at <= max_age_seconds
-
     def get_attendance_snapshot(self, max_age_seconds, now=None):
         """Immutable snapshot for the 2FA decision, taken inside the lock."""
         now = time.time() if now is None else now
