@@ -45,3 +45,6 @@ data/*.sqlite3
 
 # Face embedding backups are biometric data
 models/recognition/embeddings.json.bak_*
+
+# Attendance reports exported to Excel (contain personal data)
+*.xlsx

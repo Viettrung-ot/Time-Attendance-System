@@ -27,6 +27,8 @@ Sau khi sửa file `.service`: chép lại vào `/etc/systemd/system/` rồi `su
 
 ## Dùng hằng ngày
 
+Các lệnh thường dùng có sẵn trong `Makefile` (chạy trong thư mục `face_attendance_system`, `make help` để xem hết): `make status`, `make logs`, `make restart`, `make stop`, `make test`, `make check-db`, `make archive-logs`, `make export FROM=... TO=...`; cài service lần đầu: `make install-service`.
+
 | Việc | Lệnh |
 |---|---|
 | Trạng thái | `systemctl status face-attendance` |
