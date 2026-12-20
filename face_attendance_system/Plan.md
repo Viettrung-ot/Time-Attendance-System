@@ -593,6 +593,18 @@ Mục tiêu: có **số liệu đo thật, lặp lại được** cho 4 nhóm ch
 4. ID mới: thêm `<id>: "<person_id>"` vào `FINGERPRINT_PERSON_MAP` trong `config.py` rồi `sudo systemctl restart face-attendance` (nạp vào bảng `fingerprint_mappings`). Xóa hẳn một ID thì phải xóa cả dòng trong DB (bỏ khỏi `config.py` không đủ).
 5. Kiểm tra: quét thử 5 lần, `reads=match:…` ngay lần đọc 1 và confidence ≥ ~85; thấp hơn → đăng ký lại.
 
+**Soak test qua đêm (G4, 2026-12-20):** `resources_20261220_010222_soak_overnight.csv` (01:02–06:30, mẫu 10 s, 1966 mẫu, lưu ở `logs/measurements/20261220/`), không tải (không có điểm danh định kỳ).
+
+| Chỉ số | Kết quả |
+|---|---|
+| Khởi động lại / lỗi | 0 lần; journal không có warning; `/health` OK; DB `integrity_check` ok |
+| RAM tiến trình | 550 → 569,7 MB trong 30 phút đầu (lúc có người trước camera), sau đó **đứng yên 5 h** (slope 0,00 MB/h); kiểm tra lại sau 12 h 45 phút chạy liên tục: 569,6 MB → **không rò bộ nhớ**. (`--summarize` báo slope 0,32 MB/h vì hồi quy cả bậc khởi động) |
+| CPU tiến trình / hệ thống | TB 142,6 % (P95 144,2 %) / TB 37,2 %; đỉnh > 50 % chỉ trong 01:02–01:51 (đang có thao tác khác trên Pi) |
+| FPS | TB 7,14, thấp nhất 5,55 (FPS < 3 chỉ trong 1 phút khởi động 00:55, YOLO warm-up) |
+| Nhiệt / sụt áp | tối đa 38 °C; không undervoltage |
+
+**Kết luận G4:** Đạt một phần — ổn định, không rò bộ nhớ khi chạy không tải; còn thiếu kịch bản có điểm danh định kỳ mỗi 2–5 phút (simulator hoặc người thật; nếu dùng simulator thì dùng DB riêng để không lẫn vào dữ liệu chấm công).
+
 ---
 
 ## 9. Xuất Báo Cáo Chấm Công Ra Excel (Step 10)
