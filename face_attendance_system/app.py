@@ -36,6 +36,8 @@ from config import (
     LIVENESS_SESSION_MAX_SECONDS,
     OPENCV_NUM_THREADS,
     LIVENESS_BLINK_TARGETS,
+    LIVENESS_DEEP_CLOSED_RATIO,
+    LIVENESS_MIN_FACE_RATIO,
     LIVENESS_MIN_FACE_WIDTH,
     LIVENESS_EYE_BACKEND,
     FACE_LANDMARKER_MODEL_PATH,
@@ -117,6 +119,8 @@ def create_app():
             session_max_seconds=LIVENESS_SESSION_MAX_SECONDS,
             blink_targets=LIVENESS_BLINK_TARGETS,
             min_face_width=LIVENESS_MIN_FACE_WIDTH,
+            min_face_ratio=LIVENESS_MIN_FACE_RATIO,
+            deep_closed_ratio=LIVENESS_DEEP_CLOSED_RATIO,
             eye_state_estimator=eye_state_estimator,
         )
 
@@ -144,6 +148,8 @@ def create_app():
         eye_backend=LIVENESS_EYE_BACKEND if ACTIVE_LIVENESS_ENABLED else None,
         blink_targets=list(LIVENESS_BLINK_TARGETS),
         min_face_width=LIVENESS_MIN_FACE_WIDTH,
+        min_face_ratio=LIVENESS_MIN_FACE_RATIO,
+        deep_closed_ratio=LIVENESS_DEEP_CLOSED_RATIO,
         eye_region_width=(
             active_liveness_service.EYE_REGION_WIDTH
             if active_liveness_service is not None

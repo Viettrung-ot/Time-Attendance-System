@@ -3,7 +3,8 @@ from collections import deque
 
 import numpy as np
 
-from services.active_liveness_service import ActiveLivenessResult
+from services.active_liveness_service import ActiveLivenessResult, ActiveLivenessService
+from services.eye_state_service import EyeMeasurement
 from services.face_types import FaceDetection
 from services.frame_processor_service import FrameProcessorService
 from services.identity_state_service import IdentityStateService
@@ -38,6 +39,15 @@ class FakeRecognizer:
         }
 
 
+class FakeEyes:
+    """Eye estimator with a scripted eye aspect ratio (0.30 open, 0.10 closed)."""
+
+    ear = 0.30
+
+    def measure(self, frame_rgb, face):
+        return EyeMeasurement(self.ear, self.ear, self.ear, 0.99)
+
+
 class FakeLiveness:
     """Scripted liveness that honours the can_start_challenge gate.
 
@@ -63,8 +73,10 @@ class FakeLiveness:
         elif self.want == "WAITING":
             status = "WAITING"
         elif self.started or can_start_challenge or self.ignore_gate:
+            # Like the real service: the challenge always runs (here one
+            # closed-eye frame) before PASSED.
+            status = self.want if self.started else "CHALLENGE"
             self.started = True
-            status = self.want
         else:
             status = "WAITING"
         return ActiveLivenessResult(
@@ -227,6 +239,65 @@ class SessionAttackTests(unittest.TestCase):
         # The photo is recognized, the challenge may start, but it can only
         # pass with a real blink; no identity is published before that.
         self.assertFalse(identity.get_current()["matched"])
+
+    def make_real_liveness_processor(self):
+        """Real ActiveLivenessService driven by a scripted eye aspect ratio."""
+        eyes = FakeEyes()
+        recognizer = FakeRecognizer("trung")
+        processor, identity = make_processor(
+            [MAIN_FACE],
+            recognizer,
+            ActiveLivenessService(blink_targets=(1,), eye_state_estimator=eyes),
+        )
+        run_frames(processor, 10)
+        self.assertEqual(last_status(processor), "CHALLENGE")
+        self.assertEqual(processor.session_person_id, "trung")
+        return processor, identity, recognizer, eyes
+
+    def test_blink_of_locked_person_passes_on_any_frame_parity(self):
+        for extra_frames in (0, 1):  # recognition runs on every 2nd frame
+            with self.subTest(extra_frames=extra_frames):
+                processor, identity, _, eyes = self.make_real_liveness_processor()
+                run_frames(processor, extra_frames)
+                eyes.ear = 0.10
+                run_frames(processor, 2)
+                eyes.ear = 0.30
+                run_frames(processor, 4)
+                self.assertEqual(last_status(processor), "PASSED")
+                self.assertTrue(identity.get_attendance_snapshot(3).is_valid)
+
+    def test_photo_then_stranger_blink_then_photo_is_rejected(self):
+        """Photo locks the identity, a stranger blinks at the same place."""
+        for extra_frames in (0, 1):
+            with self.subTest(extra_frames=extra_frames):
+                processor, identity, recognizer, eyes = self.make_real_liveness_processor()
+                run_frames(processor, extra_frames)
+                recognizer.person_id = "unknown"
+                eyes.ear = 0.10
+                run_frames(processor, 3)
+                eyes.ear = 0.30
+                run_frames(processor, 1)
+                recognizer.person_id = "trung"  # photo back as early as possible
+                for _ in range(20):
+                    run_frames(processor, 1)
+                    self.assertFalse(identity.get_attendance_snapshot(3).is_valid)
+
+    def test_single_closed_frame_of_photo_does_not_vouch_for_stranger(self):
+        """One noisy closed frame on the photo must not verify a later blink."""
+        processor, identity, recognizer, eyes = self.make_real_liveness_processor()
+        eyes.ear = 0.10
+        run_frames(processor, 1)
+        eyes.ear = 0.30
+        run_frames(processor, 2)
+        recognizer.person_id = "unknown"
+        eyes.ear = 0.10
+        run_frames(processor, 3)
+        eyes.ear = 0.30
+        run_frames(processor, 1)
+        recognizer.person_id = "trung"
+        for _ in range(20):
+            run_frames(processor, 1)
+            self.assertFalse(identity.get_attendance_snapshot(3).is_valid)
 
     def test_identity_change_in_session_invalidates_liveness(self):
         liveness = FakeLiveness("PASSED")

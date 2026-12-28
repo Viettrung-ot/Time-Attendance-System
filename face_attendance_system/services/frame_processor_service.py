@@ -85,6 +85,9 @@ class FrameProcessorService:
         self.session_person_id = None
         self.session_id = None
         self.session_passed_at = None
+        # True once the locked person was recognized on a frame with closed
+        # eyes: the blink then belongs to that person (see _update_liveness).
+        self.blink_verified = False
         self._liveness_epoch = None
 
     def _log_faces(self, faces):
@@ -295,6 +298,7 @@ class FrameProcessorService:
         self.session_person_id = None
         self.session_id = None
         self.session_passed_at = None
+        self.blink_verified = False
         if self.identity_state_service is not None:
             self.identity_state_service.reset(REASON_FACE_NOT_READY)
 
@@ -314,6 +318,9 @@ class FrameProcessorService:
           WAITING   : recognize; the challenge may only start once the vote
                       is a stable enrolled person ("recognize first").
           CHALLENGE : that person is locked as session_person_id.
+                      A frame with closed eyes must be recognized as that
+                      person (blink_verified), otherwise the blink came from
+                      someone else (photo -> stranger blinks -> photo).
           PASSED    : only the locked person can be published.
         Any session reset (face lost, second face, IoU jump, timeout, cap,
         identity change) clears the vote and the published identity.
@@ -366,6 +373,7 @@ class FrameProcessorService:
                 boxes=[list(box) for box in active_result.eye_boxes],
                 ear=active_result.ear,
                 ear_baseline=active_result.ear_baseline,
+                face_ratio=active_result.face_ratio,
                 blink=f"{active_result.blink_count}/{active_result.blink_target}",
                 face_w=face.w,
                 ms=round(self.performance["liveness_ms"], 1),
@@ -401,6 +409,23 @@ class FrameProcessorService:
                     "Chưa nhận diện được, thực hiện lại",
                 )
                 return
+
+        if active_result.phase == "WAIT_CLOSE" and active_result.eyes_detected > 0:
+            # Eyes (still) open before the blink: an earlier single closed
+            # frame was noise and must not vouch for a later blink.
+            self.blink_verified = False
+
+        if (
+            active_result.is_real
+            and self.session_passed_at is None
+            and not self.blink_verified
+        ):
+            self._invalidate_session(
+                "blink_not_by_locked_person",
+                "Người chớp mắt không khớp, thực hiện lại",
+            )
+            self.latest_liveness_results = {}
+            return
 
         if active_result.is_real and self.session_passed_at is None:
             self.session_passed_at = time.time()
@@ -447,9 +472,16 @@ class FrameProcessorService:
         if self.active_liveness_service is not None:
             self._update_liveness(frame_rgb, faces, confident_indices)
 
-        if (
-            self.recognition_service is None
-            or frame_index % self._recognition_interval() != 0
+        # Always recognize a closed-eye frame of the challenge until the blink
+        # is attributed to the locked person.
+        verify_blink = any(
+            result.status == "CHALLENGE"
+            and result.eyes_detected == 0
+            and not self.blink_verified
+            for result in self.latest_liveness_results.values()
+        )
+        if self.recognition_service is None or (
+            frame_index % self._recognition_interval() != 0 and not verify_blink
         ):
             return
 
@@ -479,6 +511,13 @@ class FrameProcessorService:
                 time.perf_counter() - recognition_started
             ) * 1000.0
             stable_result = self.get_stable_identity(result)
+
+            if (
+                verify_blink
+                and result["matched"]
+                and result["person_id"] == self.session_person_id
+            ):
+                self.blink_verified = True
 
             if (
                 stable_result["matched"]

@@ -5,13 +5,19 @@
   send   send one signed fingerprint event to the running app
 
 Examples:
-  ./.venv/bin/python tools/esp32_simulator.py init
+  ./.venv/bin/python tools/esp32_simulator.py init                           # real ESP32
+  ./.venv/bin/python tools/esp32_simulator.py init --device esp32-simulator  # test device
   ./.venv/bin/python tools/esp32_simulator.py send --id 1
   ./.venv/bin/python tools/esp32_simulator.py send --id 1 --repeat-event   # idempotent retry
   ./.venv/bin/python tools/esp32_simulator.py send --id 1 --replay        # same sequence -> 401
 
 The simulator keeps its boot id and sequence counter in
 logs/esp32_simulator_state.json; --reboot starts a new boot id.
+
+"send" uses its own device id (esp32-simulator). The server only accepts the
+newest boot id of a device, so sending as esp32-as608-01 makes the server
+reject the real ESP32 (401 stale_boot_id) until it is reset; that needs
+--force-real-device. Events are written to the database of the target server.
 """
 
 import argparse
@@ -31,6 +37,7 @@ from config import DEVICE_ENV_SECRETS, DEVICE_SECRETS_FILE, PORT
 from services.device_auth_service import load_device_registry, sign
 
 DEFAULT_DEVICE = "esp32-as608-01"
+SIMULATOR_DEVICE = "esp32-simulator"
 STATE_PATH = PROJECT_ROOT / "logs" / "esp32_simulator_state.json"
 
 
@@ -67,10 +74,19 @@ def save_state(state):
 
 
 def cmd_send(args):
+    if args.device == DEFAULT_DEVICE and not args.force_real_device:
+        raise SystemExit(
+            f"Refusing to send as {DEFAULT_DEVICE}: the real ESP32 would get 401 "
+            "stale_boot_id until it is reset. Use the default device "
+            f"({SIMULATOR_DEVICE}) or add --force-real-device."
+        )
     registry = load_device_registry(DEVICE_SECRETS_FILE, DEVICE_ENV_SECRETS)
     device = registry.get(args.device)
     if device is None:
-        raise SystemExit("No secret for this device. Run: tools/esp32_simulator.py init")
+        raise SystemExit(
+            f"No secret for {args.device}. Run: tools/esp32_simulator.py init "
+            f"--device {args.device}, then restart the server."
+        )
 
     state = load_state()
     if args.reboot or "boot_id" not in state:
@@ -118,7 +134,7 @@ def cmd_send(args):
         print(error.read().decode("utf-8", "replace"))
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -128,7 +144,9 @@ def main():
     init.set_defaults(func=cmd_init)
 
     send = sub.add_parser("send")
-    send.add_argument("--device", default=DEFAULT_DEVICE)
+    send.add_argument("--device", default=SIMULATOR_DEVICE)
+    send.add_argument("--force-real-device", action="store_true",
+                      help=f"allow --device {DEFAULT_DEVICE} (locks out the real ESP32 until reset)")
     send.add_argument("--url", default=f"http://127.0.0.1:{PORT}/api/log")
     send.add_argument("--id", type=int, required=True, help="fingerprint id (0 = no match)")
     send.add_argument("--confidence", type=int, default=100)
@@ -138,7 +156,7 @@ def main():
     send.add_argument("--clock-offset", type=int, default=0, help="seconds added to the timestamp")
     send.set_defaults(func=cmd_send)
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     args.func(args)
 
 

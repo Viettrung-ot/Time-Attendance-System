@@ -12,6 +12,7 @@ from services.eye_state_service import (
     EyeMeasurement,
     EyeStateTracker,
     eye_aspect_ratio,
+    eye_mouth_ratio,
     square_face_crop,
 )
 from services.face_types import FaceDetection
@@ -20,8 +21,10 @@ FRAME = np.zeros((480, 640, 3), dtype=np.uint8)
 FACE = FaceDetection(250, 150, 120, 150, 0.9)
 
 
-def m(ear, presence=1.0):
-    return EyeMeasurement(ear=ear, ear_left=ear, ear_right=ear, presence=presence)
+def m(ear, presence=1.0, face_ratio=None):
+    return EyeMeasurement(
+        ear=ear, ear_left=ear, ear_right=ear, presence=presence, face_ratio=face_ratio
+    )
 
 
 class EyeAspectRatioTests(unittest.TestCase):
@@ -32,6 +35,20 @@ class EyeAspectRatioTests(unittest.TestCase):
         for index, (x, y) in zip(LEFT_EYE, coords):
             points[index, :2] = (x, y)
         self.assertAlmostEqual(eye_aspect_ratio(points, LEFT_EYE), 0.3)
+
+    def test_eye_mouth_ratio_ignores_size_and_rotation_but_not_tilt(self):
+        points = np.zeros((478, 3))
+        points[33, :2], points[263, :2], points[13, :2] = (0, 0), (10, 0), (5, 6)
+        self.assertAlmostEqual(eye_mouth_ratio(points), 0.6)
+        angle = np.radians(25)
+        rotation = np.array(
+            [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
+        )
+        turned = points.copy()
+        turned[:, :2] = 3 * points[:, :2] @ rotation.T
+        self.assertAlmostEqual(eye_mouth_ratio(turned), 0.6)
+        points[:, 1] *= 0.7  # vertical squeeze of a tilted photo
+        self.assertAlmostEqual(eye_mouth_ratio(points), 0.42)
 
     def test_square_crop_is_zero_padded_at_frame_border(self):
         frame = np.full((100, 100, 3), 7, dtype=np.uint8)
@@ -58,6 +75,20 @@ class EyeStateTrackerTests(unittest.TestCase):
         for _ in range(20):
             self.assertFalse(tracker.update(m(0.05)))
         self.assertAlmostEqual(tracker.baseline, 0.20)
+
+    def test_squeezed_face_is_not_a_blink_when_guard_is_on(self):
+        for min_face_ratio, tilted_state in ((0.0, False), (0.85, None)):
+            tracker = EyeStateTracker(min_face_ratio)
+            for _ in range(5):
+                tracker.update(m(0.20, face_ratio=0.60))
+            # Tilted photo: eyes and face shrink together.
+            self.assertIs(tracker.update(m(0.10, face_ratio=0.42)), tilted_state)
+            self.assertAlmostEqual(tracker.relative_face_ratio, 0.70)
+            # Real blink: only the eyes close.
+            self.assertIs(tracker.update(m(0.05, face_ratio=0.59)), False)
+            # Neither frame may change the open-eye baselines.
+            self.assertAlmostEqual(tracker.baseline, 0.20)
+            self.assertEqual(set(tracker.face_ratios), {0.60})
 
     def test_low_presence_or_missing_measurement_is_ambiguous(self):
         tracker = EyeStateTracker()
@@ -110,6 +141,29 @@ class MediaPipeLivenessTests(unittest.TestCase):
         for ear in (0.06, 0.15, 0.05, 0.15, 0.20, 0.20):
             result = self.step(ear)
         self.assertEqual(result.status, "PASSED")
+
+    def test_half_closed_eyes_are_not_a_blink_with_deep_ratio(self):
+        self.service.deep_closed_ratio = 0.35
+        for _ in range(5):
+            self.step(0.20)
+        # Narrowed to 50% as by a tilted photo: closed frames, no blink.
+        for ear in (0.10, 0.10, 0.10, 0.20, 0.20, 0.20):
+            result = self.step(ear)
+        self.assertEqual((result.status, result.phase), ("CHALLENGE", "WAIT_CLOSE"))
+        self.assertEqual(result.blink_count, 0)
+        # A full blink in the same challenge still passes, also when the
+        # deepest frame comes after the closure was confirmed.
+        for ear in (0.12, 0.10, 0.04, 0.20, 0.20):
+            result = self.step(ear)
+        self.assertEqual(result.status, "PASSED")
+
+    def test_deep_frame_before_reopening_does_not_vouch_for_a_later_blink(self):
+        self.service.deep_closed_ratio = 0.35
+        for _ in range(5):
+            self.step(0.20)
+        for ear in (0.04, 0.20, 0.10, 0.10, 0.20, 0.20):
+            result = self.step(ear)
+        self.assertEqual(result.status, "CHALLENGE")
 
     def test_constant_ear_never_passes(self):
         for _ in range(60):

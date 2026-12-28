@@ -153,9 +153,14 @@ void setup() {
 ## 5. Kiểm thử không cần ESP32
 
 ```bash
+# Một lần: tạo khóa cho thiết bị giả lập (không dùng khóa của ESP32 thật), rồi khởi động lại server
+./.venv/bin/python tools/esp32_simulator.py init --device esp32-simulator
+
 ./.venv/bin/python tools/esp32_simulator.py send --id 1                 # quét vân tay ID 1
 ./.venv/bin/python tools/esp32_simulator.py send --id 1 --repeat-event  # gửi lại → X-Idempotent-Replay
 ./.venv/bin/python tools/esp32_simulator.py send --id 1 --replay        # trùng sequence → 401
 ./.venv/bin/python tools/esp32_simulator.py send --id 1 --reboot        # boot id mới
 ./.venv/bin/python tools/esp32_simulator.py send --id 1 --clock-offset 60  # lệch giờ → 401
 ```
+
+Simulator gửi bằng device id riêng `esp32-simulator`. Server chỉ chấp nhận boot id mới nhất của mỗi thiết bị, nên nếu gửi bằng `esp32-as608-01` thì ESP32 thật sẽ bị 401 `stale_boot_id` cho tới khi reset (phải thêm `--force-real-device` mới gửi được). Sự kiện giả lập vẫn ghi vào database của server đích. Kiểm thử xong nên xóa mục `esp32-simulator` khỏi `device_secrets.json` và khởi động lại server.
