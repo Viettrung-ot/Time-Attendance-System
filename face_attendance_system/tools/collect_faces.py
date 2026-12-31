@@ -116,8 +116,10 @@ def main():
                 time.sleep(args.delay)
                 continue
 
-            face_crop = crop_face_rgb(frame_rgb, face, FACE_CROP_MARGIN)
-            face_crop = resize_face_for_mobilefacenet(face_crop, FACE_CROP_SIZE)
+            # Saved at camera resolution with the original proportions: the
+            # face alignment of build_embeddings.py needs both.
+            face_image = crop_face_rgb(frame_rgb, face, FACE_CROP_MARGIN)
+            face_crop = resize_face_for_mobilefacenet(face_image, FACE_CROP_SIZE)
 
             if face_crop is None:
                 print("Invalid face crop")
@@ -139,7 +141,7 @@ def main():
             output_path = output_dir / f"{image_index:04d}.jpg"
             image_index += 1
 
-            face_bgr = cv2.cvtColor(face_crop, cv2.COLOR_RGB2BGR)
+            face_bgr = cv2.cvtColor(face_image, cv2.COLOR_RGB2BGR)
             cv2.imwrite(str(output_path), face_bgr)
 
             print(f"Saved {saved_count}/{args.count}: {output_path}")

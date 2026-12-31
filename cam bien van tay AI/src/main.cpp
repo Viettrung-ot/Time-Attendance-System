@@ -101,6 +101,10 @@ const char pass[] = WIFI_PASSWORD;
 #define ENROLL_STEP_TIMEOUT_MS 15000
 #define IDLE_SCREEN_MS 4000
 #define HEALTH_LOG_MS 60000        // in dòng [HEALTH] (heap, RSSI) mỗi 60 s
+#define ALERT_POLL_MS 2000         // lúc rảnh, hỏi Pi có cảnh báo khuôn mặt mới không
+#define ALERT_RETRY_MS 15000       // Pi không trả lời: hỏi thưa lại
+#define ALERT_HTTP_TIMEOUT_MS 500  // ngắn, để không làm chậm việc phát hiện ngón tay
+#define ALERT_MAX_AGE_S 10         // cảnh báo cũ hơn thì không hiện nữa
 #define MIN_VALID_EPOCH 1700000000L // trước thời điểm này = chưa đồng bộ NTP
 
 // --- ĐỐI TƯỢNG ---
@@ -135,6 +139,11 @@ unsigned long buttonPressedAt = 0;
 unsigned long lastHealthLog = 0;
 uint32_t wifiDropCount = 0;      // số lần mất WiFi kể từ khi khởi động
 bool buttonFired = false;
+
+unsigned long lastAlertPoll = 0;
+unsigned long alertPollInterval = ALERT_POLL_MS;
+bool alertPollFailed = false;
+String lastAlertKey; // cảnh báo đã xử lý, để không hiện lại
 
 String serialLine;
 
@@ -191,6 +200,19 @@ void lcdShow(const String &line1, const String &line2, unsigned long holdMs = 30
   lcdLine(1, line2);
   lcdHoldUntil = millis() + holdMs;
   lastIdleScreen = millis();
+}
+
+// Nghi gian lận: nháy đèn nền 2 lần (~0,5 s) để người đứng gần chú ý.
+void lcdShowDanger(const String &line1, const String &line2, unsigned long holdMs = 4000)
+{
+  lcdShow(line1, line2, holdMs);
+  for (int i = 0; i < 2; i++)
+  {
+    lcd.noBacklight();
+    delay(120);
+    lcd.backlight();
+    delay(120);
+  }
 }
 
 // ===================== NỀN (WiFi / ERa) =====================
@@ -324,6 +346,27 @@ String hmacSha256Hex(const String &message)
   return String(hex);
 }
 
+// Chuẩn bị một POST có chữ ký HMAC (chưa gửi); mỗi lần gọi dùng một sequence mới.
+bool beginSignedPost(HTTPClient &http, WiFiClient &client, const IPAddress &ip,
+                     const char *path, const char *body)
+{
+  String ts = String((unsigned long)time(nullptr));
+  String seq = String((unsigned long)++sequenceCounter);
+  String toSign = String(DEVICE_ID) + "\n" + ts + "\n" + seq + "\n" + bootId + "\n" + body;
+
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  if (!http.begin(client, ip.toString(), PI_PORT, path))
+    return false;
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-Device-ID", DEVICE_ID);
+  http.addHeader("X-Timestamp", ts);
+  http.addHeader("X-Sequence", seq);
+  http.addHeader("X-Boot-ID", bootId);
+  http.addHeader("X-Signature", hmacSha256Hex(toSign));
+  return true;
+}
+
 // Gửi một lần quét. Lỗi mạng -> gửi lại với CÙNG event_id, sequence mới.
 PiResult sendFingerprintEvent(uint16_t fingerId, uint16_t confidence)
 {
@@ -356,30 +399,18 @@ PiResult sendFingerprintEvent(uint16_t fingerId, uint16_t confidence)
              local.tm_hour, local.tm_min, local.tm_sec,
              local.tm_year + 1900, local.tm_mon + 1, local.tm_mday);
 
-    String ts = String((unsigned long)now);
-    String seq = String((unsigned long)++sequenceCounter); // số mới cho mỗi lần gửi
-    String toSign = String(DEVICE_ID) + "\n" + ts + "\n" + seq + "\n" + bootId + "\n" + body;
-
     WiFiClient client;
     HTTPClient http;
-    http.setConnectTimeout(HTTP_TIMEOUT_MS);
-    http.setTimeout(HTTP_TIMEOUT_MS);
-    if (!http.begin(client, ip.toString(), PI_PORT, "/api/log"))
+    if (!beginSignedPost(http, client, ip, "/api/log", body))
     {
       result.httpCode = -1;
       continue;
     }
     const char *wantedHeaders[] = {"X-Idempotent-Replay"};
     http.collectHeaders(wantedHeaders, 1);
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("X-Device-ID", DEVICE_ID);
-    http.addHeader("X-Timestamp", ts);
-    http.addHeader("X-Sequence", seq);
-    http.addHeader("X-Boot-ID", bootId);
-    http.addHeader("X-Signature", hmacSha256Hex(toSign));
 
-    Serial.printf("[HTTP] POST %s:%d seq=%s event=%s id=%u\n",
-                  ip.toString().c_str(), PI_PORT, seq.c_str(), eventId, fingerId);
+    Serial.printf("[HTTP] POST %s:%d seq=%lu event=%s id=%u\n", ip.toString().c_str(),
+                  PI_PORT, (unsigned long)sequenceCounter, eventId, fingerId);
     unsigned long postStart = millis();
     int code = http.POST((uint8_t *)body, strlen(body));
     result.httpCode = code;
@@ -411,6 +442,68 @@ PiResult sendFingerprintEvent(uint16_t fingerId, uint16_t confidence)
     serviceBackground();
   }
   return result;
+}
+
+// Báo lỗi đăng ký vân tay để Pi hiện lên dashboard. Chỉ gửi một lần: LCD đã
+// hiện lỗi rồi, mất mạng thì bỏ qua. Mã lỗi: ENROLL_ERRORS trong alert_service.py.
+void reportEnrollFailure(const char *error, uint16_t id)
+{
+  if (!WiFi.isConnected() || !timeValid())
+    return;
+  char body[96];
+  snprintf(body, sizeof(body),
+           "{\"type\":\"enroll_failed\",\"enroll_id\":%u,\"error\":\"%s\"}", id, error);
+  WiFiClient client;
+  HTTPClient http;
+  if (!beginSignedPost(http, client, resolvePi(false), "/api/enroll-failed", body))
+    return;
+  int code = http.POST((uint8_t *)body, strlen(body));
+  http.end();
+  Serial.printf("[ENROLL] Báo lỗi cho Pi: HTTP %d\n", code);
+}
+
+// Hiện cảnh báo khuôn mặt của Pi (nghi dùng ảnh, tráo người, nhiều mặt...).
+// Chữ hiển thị do Pi gửi, nên đổi câu chữ không cần nạp lại ESP32. Chỉ để
+// hiển thị: không ảnh hưởng quyết định chấm công.
+void pollPiAlert()
+{
+  if (millis() < lcdHoldUntil || millis() - lastAlertPoll < alertPollInterval ||
+      !WiFi.isConnected())
+    return;
+
+  WiFiClient client;
+  HTTPClient http;
+  http.setConnectTimeout(ALERT_HTTP_TIMEOUT_MS);
+  http.setTimeout(ALERT_HTTP_TIMEOUT_MS);
+  int code = -1;
+  if (http.begin(client, resolvePi(alertPollFailed).toString(), PI_PORT, "/api/alerts/lcd"))
+    code = http.GET();
+  String response = code == HTTP_CODE_OK ? http.getString() : String();
+  http.end();
+
+  lastAlertPoll = millis();
+  alertPollFailed = code <= 0; // lỗi mạng: lần sau tìm lại địa chỉ Pi
+  alertPollInterval = code == HTTP_CODE_OK ? ALERT_POLL_MS : ALERT_RETRY_MS;
+
+  JsonDocument doc;
+  if (code != HTTP_CODE_OK || deserializeJson(doc, response) != DeserializationError::Ok)
+    return;
+  String key = (const char *)(doc["key"] | "");
+  if (key.length() == 0 || key == lastAlertKey)
+    return;
+  lastAlertKey = key;
+  if ((doc["age"] | 1000.0f) > ALERT_MAX_AGE_S)
+    return;
+
+  String line1 = (const char *)(doc["line1"] | "");
+  String line2 = (const char *)(doc["line2"] | "");
+  bool danger = strcmp(doc["level"] | "", "danger") == 0;
+  Serial.printf("[ALERT] %s: %s / %s\n", danger ? "nghi gian lận" : "cảnh báo",
+                line1.c_str(), line2.c_str());
+  if (danger)
+    lcdShowDanger(line1, line2);
+  else
+    lcdShow(line1, line2, 3000);
 }
 
 void showPiResult(const PiResult &r)
@@ -451,7 +544,7 @@ void showPiResult(const PiResult &r)
   else if (s == "liveness_not_passed")
     lcdShow("Chop mat truoc", "roi quet lai", 3000);
   else if (s == "face_mismatch")
-    lcdShow("Mat khong khop", "Tu choi", 3000);
+    lcdShowDanger("! NGHI GIAN LAN", "Mat khong khop");
   else if (s == "face_unknown")
     lcdShow("Mat chua dang ky", "Tu choi", 3000);
   else if (s == "fingerprint_no_match")
@@ -712,10 +805,12 @@ uint16_t findFreeId()
   return 0;
 }
 
-bool enrollFail(const String &reason)
+// error = mã gửi cho Pi, reason = chữ trên LCD
+bool enrollFail(const char *error, const String &reason, uint16_t id)
 {
   Serial.println("[ENROLL] Thất bại: " + reason);
   lcdShow("Dang ky loi", reason, 4000);
+  reportEnrollFailure(error, id);
   waitFingerRemoved(3000);
   return false;
 }
@@ -729,32 +824,32 @@ bool enrollFingerprint(uint16_t requestedId)
     lcdShow("Dang ky", "Tim ID trong...", 10000);
     id = findFreeId();
     if (id == 0)
-      return enrollFail("Het ID / loi AS608");
+      return enrollFail("no_free_id", "Het ID / loi AS608", 0);
   }
   else
   {
     if (id > MAX_FINGER_ID)
-      return enrollFail("ID 1.." + String(MAX_FINGER_ID));
+      return enrollFail("invalid_id", "ID 1.." + String(MAX_FINGER_ID), 0);
     bool error = false;
     if (slotOccupied(id, &error))
     {
       Serial.printf("[ENROLL] ID %u đã có mẫu. Xóa trước bằng lệnh: delete %u\n", id, id);
-      return enrollFail("ID " + String(id) + " da co mau");
+      return enrollFail("id_used", "ID " + String(id) + " da co mau", id);
     }
     if (error)
-      return enrollFail("Loi giao tiep");
+      return enrollFail("comm_error", "Loi giao tiep", id);
   }
 
   Serial.printf("[ENROLL] Đăng ký ID %u: đặt ngón tay lên cảm biến\n", id);
   lcdShow("Dang ky ID " + String(id), "Dat ngon tay", ENROLL_STEP_TIMEOUT_MS);
   if (!waitForFingerImage(ENROLL_STEP_TIMEOUT_MS))
-    return enrollFail("Het thoi gian");
+    return enrollFail("timeout", "Het thoi gian", id);
   if (finger.image2Tz(1) != FINGERPRINT_OK)
-    return enrollFail("Anh mo, thu lai");
+    return enrollFail("blurry", "Anh mo, thu lai", id);
 
   // Không cho một ngón tay chiếm 2 ID.
   if (finger.fingerFastSearch() == FINGERPRINT_OK)
-    return enrollFail("Da co: ID " + String(finger.fingerID));
+    return enrollFail("finger_exists", "Da co: ID " + String(finger.fingerID), finger.fingerID);
 
   Serial.println("[ENROLL] Nhấc tay ra");
   lcdShow("Nhac tay ra", "", ENROLL_STEP_TIMEOUT_MS);
@@ -764,17 +859,17 @@ bool enrollFingerprint(uint16_t requestedId)
   Serial.println("[ENROLL] Đặt lại cùng ngón tay");
   lcdShow("Dat lai lan 2", "cung ngon tay", ENROLL_STEP_TIMEOUT_MS);
   if (!waitForFingerImage(ENROLL_STEP_TIMEOUT_MS))
-    return enrollFail("Het thoi gian");
+    return enrollFail("timeout", "Het thoi gian", id);
   if (finger.image2Tz(2) != FINGERPRINT_OK)
-    return enrollFail("Anh mo, thu lai");
+    return enrollFail("blurry", "Anh mo, thu lai", id);
 
   uint8_t p = finger.createModel();
   if (p == FINGERPRINT_ENROLLMISMATCH)
-    return enrollFail("2 lan khong khop");
+    return enrollFail("mismatch", "2 lan khong khop", id);
   if (p != FINGERPRINT_OK)
-    return enrollFail("Loi tao mau");
+    return enrollFail("create_error", "Loi tao mau", id);
   if (finger.storeModel(id) != FINGERPRINT_OK)
-    return enrollFail("Loi luu flash");
+    return enrollFail("store_error", "Loi luu flash", id);
 
   finger.getTemplateCount();
   Serial.printf("[ENROLL] Đã lưu ID %u (tổng %u mẫu).\n", id, finger.templateCount);
@@ -1051,6 +1146,7 @@ void loop()
     lastFingerPoll = millis();
     checkFingerprint();
   }
+  pollPiAlert();
   updateIdleLcd();
   logHealth();
 }

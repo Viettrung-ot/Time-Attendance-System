@@ -1,6 +1,6 @@
 """Lightweight active blink challenge using OpenCV's eye cascade."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import secrets
 import threading
 import time
@@ -27,11 +27,18 @@ class ActiveLivenessResult:
     # MediaPipe backend only: eye aspect ratio and the adaptive open baseline.
     ear: object = None
     ear_baseline: object = None
+    # Eye-mouth ratio relative to open eyes: ~1 for a blink, lower when a
+    # photo is tilted (EyeStateTracker).
+    face_ratio: object = None
+    # Landmarks of this frame for face alignment (EyeMeasurement.face_points).
+    face_points: object = field(default=None, compare=False)
     # Why the last reset happened (no_face, multiple_faces, iou_jump,
     # challenge_timeout, session_cap, invalidated) and, for iou_jump, the
     # IoU between the previous and the current face box (Plan 8.4.5).
     reset_reason: object = None
     reset_iou: object = None
+    # Challenge step after this frame: WAIT_OPEN, WAIT_CLOSE, WAIT_REOPEN, PASSED.
+    phase: str = ""
 
 
 class ActiveLivenessService:
@@ -57,12 +64,20 @@ class ActiveLivenessService:
         blink_targets=(1, 2),
         min_face_width=0,
         eye_state_estimator=None,
+        min_face_ratio=0.0,
+        deep_closed_ratio=0.0,
     ):
         # None -> legacy Haar eye cascade; otherwise an object with
         # measure(frame_rgb, face) -> EyeMeasurement (MediaPipe EAR).
         self.eye_state_estimator = eye_state_estimator
-        self._eye_tracker = EyeStateTracker()
+        self._eye_tracker = EyeStateTracker(min_face_ratio)
         self._ear = None
+        # > 0: every blink needs one closed frame with the EAR below this
+        # fraction of the open baseline (fully closed eyes). A tilted photo
+        # only narrows the eyes. MediaPipe backend only; 0 disables it.
+        self.deep_closed_ratio = float(deep_closed_ratio)
+        self._deep_closed = False
+        self._face_points = None
         self.session_max_seconds = (
             self.DEFAULT_SESSION_MAX_SECONDS
             if session_max_seconds is None
@@ -154,6 +169,9 @@ class ActiveLivenessService:
             if self.eye_state_estimator is not None:
                 eye_state = self._eye_tracker.update(measurement)
                 self._ear = measurement.ear if measurement is not None else None
+                self._face_points = (
+                    measurement.face_points if measurement is not None else None
+                )
                 # Keep eyes_detected meaningful for logs/dashboard:
                 # 2 = open, 0 = closed, 1 = ambiguous.
                 eyes_detected = {True: 2, False: 0, None: 1}[eye_state]
@@ -202,8 +220,10 @@ class ActiveLivenessService:
             elif self._phase == "WAIT_CLOSE":
                 if eye_state is True:
                     self._closed_frames = 0
+                    self._deep_closed = False
                 elif eye_state is False:
                     self._closed_frames += 1
+                    self._deep_closed |= self._is_deep_closed()
 
                 if self._closed_frames >= self.CLOSED_CONFIRM_FRAMES:
                     self._phase = "WAIT_REOPEN"
@@ -216,9 +236,13 @@ class ActiveLivenessService:
                     self._open_frames += 1
                 elif eye_state is False:
                     self._open_frames = 0
+                    self._deep_closed |= self._is_deep_closed()
 
                 if self._open_frames >= self.REOPEN_CONFIRM_FRAMES:
-                    self._blink_count += 1
+                    if self._deep_closed:
+                        self._blink_count += 1
+                    # else: the eyes never closed fully, wait for a new blink.
+                    self._deep_closed = False
                     self._closed_frames = 0
                     self._open_frames = 0
                     if self._blink_count >= self._blink_target:
@@ -301,11 +325,23 @@ class ActiveLivenessService:
             for ex, ey, ew, eh in eyes
         )
 
+    def _is_deep_closed(self):
+        """True if this closed frame shows fully closed eyes."""
+        if self.deep_closed_ratio <= 0 or self.eye_state_estimator is None:
+            return True
+        baseline = self._eye_tracker.baseline
+        return (
+            self._ear is not None
+            and baseline is not None
+            and self._ear < baseline * self.deep_closed_ratio
+        )
+
     def _start_blink_challenge(self, current_time):
         self._phase = "WAIT_CLOSE"
         self._blink_target = secrets.choice(self.blink_targets)
         self._blink_count = 0
         self._closed_frames = 0
+        self._deep_closed = False
         self._open_frames = 0
         self._phase_started_at = current_time
         self._status = "CHALLENGE"
@@ -313,8 +349,8 @@ class ActiveLivenessService:
 
     def _blink_instruction(self):
         if self._blink_target == 2:
-            return f"Nhắm rồi mở mắt {self._blink_target} lần ({self._blink_count}/{self._blink_target})"
-        return f"Nhắm rồi mở mắt ({self._blink_count}/{self._blink_target})"
+            return f"Nhắm mắt chậm (~1 giây) rồi mở {self._blink_target} lần ({self._blink_count}/{self._blink_target})"
+        return f"Nhắm mắt chậm (~1 giây) rồi mở ({self._blink_count}/{self._blink_target})"
 
     def _reset_challenge(self, reason=None, iou=None):
         self._epoch += 1
@@ -325,6 +361,7 @@ class ActiveLivenessService:
         self._blink_count = 0
         self._open_frames = 0
         self._closed_frames = 0
+        self._deep_closed = False
         self._phase_started_at = None
         self._passed_at = None
         self._status = "WAITING"
@@ -336,6 +373,7 @@ class ActiveLivenessService:
         self._eye_boxes = ()
         self._eye_tracker.reset()
         self._ear = None
+        self._face_points = None
         self._reset_challenge(reason, iou)
         self._status = "NO_FACE"
         self._instruction = "Đưa một khuôn mặt vào camera"
@@ -352,6 +390,13 @@ class ActiveLivenessService:
             eye_boxes=self._eye_boxes,
             reset_reason=self._reset_reason,
             reset_iou=self._reset_iou,
+            phase=self._phase,
+            face_points=self._face_points,
+            face_ratio=(
+                None
+                if self._eye_tracker.relative_face_ratio is None
+                else round(self._eye_tracker.relative_face_ratio, 3)
+            ),
             ear=None if self._ear is None else round(self._ear, 4),
             ear_baseline=(
                 None

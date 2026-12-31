@@ -13,6 +13,7 @@ from config import (
     DEVICE_TIMESTAMP_TOLERANCE_SECONDS,
     FACE_FINGERPRINT_MATCH_WINDOW_SECONDS,
 )
+from services.alert_service import ENROLL_ERRORS, AlertService
 from services.attendance_service import ReplayError
 from services.device_auth_service import DeviceAuthError, authenticate_request
 from services.two_factor_service import evaluate_two_factor
@@ -82,6 +83,31 @@ def parse_fingerprint_event(raw_body):
     }
 
 
+def parse_enroll_failure(raw_body):
+    """Validate the JSON body of /api/enroll-failed. Raises ValueError.
+
+    The fields differ from /api/log on purpose: a signed body of one endpoint
+    is never valid on the other.
+    """
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError("body must be JSON") from None
+    if not isinstance(payload, dict) or payload.get("type") != "enroll_failed":
+        raise ValueError("type must be enroll_failed")
+
+    enroll_id = payload.get("enroll_id")
+    if not isinstance(enroll_id, int) or isinstance(enroll_id, bool):
+        raise ValueError("enroll_id must be an integer")
+    if not 0 <= enroll_id <= 127:
+        raise ValueError("enroll_id must be between 0 and 127")
+
+    error = payload.get("error")
+    if not isinstance(error, str) or error not in ENROLL_ERRORS:
+        raise ValueError("unknown error code")
+    return error, enroll_id
+
+
 def generate_frames(frame_processor):
     last_sequence = -1
 
@@ -116,7 +142,10 @@ def register_routes(
     identity_state_service=None,
     event_logger=None,
     device_registry=None,
+    alert_service=None,
 ):
+    alert_service = alert_service or AlertService()
+
     @app.before_request
     def start_api_log_timer():
         if request.path == "/api/log":
@@ -154,6 +183,10 @@ def register_routes(
             duration_ms,
         )
 
+        replayed = response.headers.get("X-Idempotent-Replay") == "true"
+        if not replayed:  # a retry of the same scan is not a second alert
+            alert_service.add_api_result(response.status_code, body)
+
         if event_logger is None:
             return response
 
@@ -163,7 +196,7 @@ def register_routes(
             duration_ms=duration_ms,
             device_id=request.headers.get("X-Device-ID"),
             sequence=request.headers.get("X-Sequence"),
-            idempotent_replay=response.headers.get("X-Idempotent-Replay") == "true",
+            idempotent_replay=replayed,
             reason=body.get("reason"),
             request=payload if isinstance(payload, dict) else None,
             status=body.get("status"),
@@ -202,6 +235,17 @@ def register_routes(
             "identity": identity,
             "liveness": frame_processor.health().get("last_liveness"),
         })
+
+    @app.get("/api/alerts/recent")
+    def recent_alerts():
+        return jsonify({
+            "instance": alert_service.instance,
+            "alerts": alert_service.recent(),
+        })
+
+    @app.get("/api/alerts/lcd")
+    def lcd_alert():
+        return jsonify(alert_service.latest_for_lcd())
 
     @app.get("/")
     def index():
@@ -295,21 +339,20 @@ def register_routes(
 
         return jsonify(identity_state_service.get_current())
 
-    @app.post("/api/log")
-    def api_log():
-        """ESP32 fingerprint event with HMAC auth + face 2FA (Plan 4.4)."""
-        if attendance_service is None or identity_state_service is None:
-            return jsonify({"error": "service_not_configured"}), 503
+    def read_device_request():
+        """Size, headers, timestamp drift and HMAC signature (no DB access).
 
+        Returns (device_request, raw_body, None) or (None, None, response).
+        """
         if not device_registry:
-            return jsonify({"error": "no_device_registered"}), 503
+            return None, None, (jsonify({"error": "no_device_registered"}), 503)
 
-        # 1. Outside the DB: size, headers, timestamp drift, HMAC signature.
+        too_large = (jsonify({"error": "payload_too_large"}), 413)
         if (request.content_length or 0) > DEVICE_MAX_BODY_BYTES:
-            return jsonify({"error": "payload_too_large"}), 413
+            return None, None, too_large
         raw_body = request.get_data(cache=True)
         if len(raw_body) > DEVICE_MAX_BODY_BYTES:
-            return jsonify({"error": "payload_too_large"}), 413
+            return None, None, too_large
 
         try:
             device_request = authenticate_request(
@@ -319,7 +362,50 @@ def register_routes(
                 DEVICE_TIMESTAMP_TOLERANCE_SECONDS,
             )
         except DeviceAuthError as error:
+            return None, None, (
+                jsonify({"error": "unauthorized", "reason": error.reason}), 401
+            )
+        return device_request, raw_body, None
+
+    @app.post("/api/enroll-failed")
+    def enroll_failed():
+        """ESP32 could not enroll a finger: show it on the dashboard."""
+        if attendance_service is None:
+            return jsonify({"error": "service_not_configured"}), 503
+
+        device_request, raw_body, rejected = read_device_request()
+        if rejected is not None:
+            body, status = rejected
+            if status == 401:
+                alert_service.add_rejected_request(body.get_json().get("reason"))
+            return rejected
+        try:
+            error_code, enroll_id = parse_enroll_failure(raw_body)
+        except ValueError as error:
+            return jsonify({"error": "invalid_payload", "reason": str(error)}), 400
+        try:
+            attendance_service.accept_device_request(device_request)
+        except ReplayError as error:
+            alert_service.add_rejected_request(error.reason)
             return jsonify({"error": "unauthorized", "reason": error.reason}), 401
+
+        logger.warning(
+            "Fingerprint enrollment failed device=%s id=%s error=%s",
+            device_request.device_id, enroll_id, error_code,
+        )
+        alert_service.add_enroll_failure(error_code, enroll_id)
+        return jsonify({"status": "ok"})
+
+    @app.post("/api/log")
+    def api_log():
+        """ESP32 fingerprint event with HMAC auth + face 2FA (Plan 4.4)."""
+        if attendance_service is None or identity_state_service is None:
+            return jsonify({"error": "service_not_configured"}), 503
+
+        # 1. Outside the DB: size, headers, timestamp drift, HMAC signature.
+        device_request, raw_body, rejected = read_device_request()
+        if rejected is not None:
+            return rejected
 
         try:
             event = parse_fingerprint_event(raw_body)

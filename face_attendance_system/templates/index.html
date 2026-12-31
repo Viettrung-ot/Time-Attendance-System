@@ -391,6 +391,84 @@
       color: var(--bad);
     }
 
+    .alert-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 340px;
+      overflow-y: auto;
+    }
+
+    .alert-row {
+      display: grid;
+      grid-template-columns: 72px 130px 1fr;
+      gap: 14px;
+      align-items: center;
+      padding: 12px 16px;
+      border: 1px solid var(--line);
+      border-left: 4px solid var(--warn);
+      border-radius: 10px;
+      background: rgba(0, 0, 0, 0.2);
+      font-size: 14px;
+    }
+
+    .alert-row.danger { border-left-color: var(--bad); }
+
+    .alert-time,
+    .alert-detail,
+    .alert-empty { color: var(--text-muted); }
+
+    .alert-title { font-weight: 600; color: #fff; }
+
+    .alert-detail { margin-top: 2px; line-height: 1.45; }
+
+    .toasts {
+      position: fixed;
+      top: 20px;
+      right: 20px;
+      z-index: 10;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      width: min(380px, calc(100vw - 40px));
+    }
+
+    .toast {
+      position: relative;
+      padding: 14px 44px 14px 16px;
+      border: 1px solid var(--warn);
+      border-left-width: 6px;
+      border-radius: 12px;
+      background: #1a202c;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
+      font-size: 14px;
+      animation: fadeInDown 0.25s ease-out;
+    }
+
+    .toast.danger { border-color: var(--bad); }
+
+    .toast-level {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--warn);
+    }
+
+    .toast.danger .toast-level { color: var(--bad); }
+
+    .toast-close {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      width: 28px;
+      height: 28px;
+      border: none;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 18px;
+      cursor: pointer;
+    }
+
     @media (max-width: 960px) {
       .layout {
         grid-template-columns: 1fr;
@@ -408,10 +486,16 @@
       .stats {
         grid-template-columns: 1fr;
       }
+      .alert-row {
+        grid-template-columns: 1fr;
+        gap: 6px;
+        justify-items: start;
+      }
     }
   </style>
 </head>
 <body>
+  <div class="toasts" id="toasts" role="alert"></div>
   <main>
     <header>
       <div>
@@ -476,6 +560,15 @@
 
     <section class="section">
       <div class="panel">
+        <h2>Cảnh Báo Gần Đây</h2>
+        <div class="alert-list" id="alert-list">
+          <div class="alert-empty">Chưa có cảnh báo</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="panel">
         <h2>Xuất Excel</h2>
         <form id="export-form" class="export-form">
           <label class="export-field">Từ ngày
@@ -534,7 +627,7 @@
                 <th>Giờ Thiết Bị</th>
                 <th>Ngày Thiết Bị</th>
                 <th>Giờ Hệ Thống Nhận</th>
-                <th>Trạng thái thô</th>
+                <th>Kết quả</th>
               </tr>
             </thead>
             <tbody id="events-body">
@@ -548,6 +641,25 @@
 
   <script>
     const statusNode = document.getElementById("refresh-status");
+
+    const STATUS_LABELS = {
+      matched: "Đã chấm công",
+      attendance_recorded: "Đã chấm công",
+      attendance_already_recorded: "Đã chấm trước đó",
+      face_mismatch: "Khuôn mặt không khớp vân tay",
+      face_unknown: "Không nhận ra khuôn mặt",
+      face_not_ready: "Chưa có khuôn mặt",
+      liveness_not_passed: "Chưa chớp mắt",
+      fingerprint_no_match: "Vân tay không khớp",
+      no_match: "Vân tay không khớp",
+      unknown_fingerprint_id: "Vân tay chưa gán tên",
+    };
+
+    const ALERT_LEVELS = {
+      danger: { label: "Nghi gian lận", badge: "bad", seconds: 15 },
+      warning: { label: "Cảnh báo", badge: "warn", seconds: 8 },
+    };
+    const MAX_TOASTS = 4;
 
     function escapeHtml(value) {
       return String(value ?? "")
@@ -574,10 +686,14 @@
     }
 
     function statusClass(status) {
-      if (status === "matched" || status === "fingerprint_matched") return "good";
-      if (status === "no_match" || status === "unknown_fingerprint_id") return "warn";
-      if (status === "face_mismatch" || status === "face_unknown") return "bad";
+      if (["matched", "fingerprint_matched", "attendance_recorded"].includes(status)) return "good";
+      if (status === "face_mismatch") return "bad";
+      if (status in STATUS_LABELS && status !== "attendance_already_recorded") return "warn";
       return "";
+    }
+
+    function statusLabel(status) {
+      return STATUS_LABELS[status] ?? status;
     }
 
     async function fetchJson(url) {
@@ -632,7 +748,7 @@
           <td>${formatPercent(record.face_similarity)}</td>
           <td>${escapeHtml(record.fingerprint_confidence ?? "--")}</td>
           <td>${escapeHtml(formatTime(record.recorded_at))}</td>
-          <td><span class="badge ${statusClass(record.status)}">${escapeHtml(record.status)}</span></td>
+          <td><span class="badge ${statusClass(record.status)}">${escapeHtml(statusLabel(record.status))}</span></td>
         </tr>
       `).join("");
     }
@@ -652,7 +768,7 @@
           <td>${escapeHtml(event.device_time ?? "--")}</td>
           <td>${escapeHtml(event.device_date ?? "--")}</td>
           <td>${escapeHtml(formatTime(event.received_at))}</td>
-          <td><span class="badge ${statusClass(event.raw_status)}">${escapeHtml(event.raw_status)}</span></td>
+          <td><span class="badge ${statusClass(event.raw_status)}">${escapeHtml(statusLabel(event.raw_status))}</span></td>
         </tr>
       `).join("");
     }
@@ -680,6 +796,72 @@
         const state = await fetchJson("/api/biometric/current");
         if (state.identity) renderIdentity(state.identity);
         renderLiveness(state.liveness);
+      } catch (error) {
+        console.error(error);
+      }
+    }
+
+    function alertTitle(alert) {
+      return escapeHtml(alert.title) + (alert.count > 1 ? ` (${Number(alert.count)} lần)` : "");
+    }
+
+    function renderAlerts(alerts) {
+      const list = document.getElementById("alert-list");
+      if (!alerts.length) {
+        list.innerHTML = '<div class="alert-empty">Chưa có cảnh báo</div>';
+        return;
+      }
+      list.innerHTML = alerts.map((alert) => {
+        const level = ALERT_LEVELS[alert.level] ?? ALERT_LEVELS.warning;
+        return `
+          <div class="alert-row ${escapeHtml(alert.level)}">
+            <span class="alert-time">${new Date(alert.time * 1000).toLocaleTimeString("vi-VN")}</span>
+            <span><span class="badge ${level.badge}">${level.label}</span></span>
+            <div>
+              <div class="alert-title">${alertTitle(alert)}</div>
+              <div class="alert-detail">${escapeHtml(alert.detail)}</div>
+            </div>
+          </div>`;
+      }).join("");
+    }
+
+    function showToast(alert) {
+      const level = ALERT_LEVELS[alert.level] ?? ALERT_LEVELS.warning;
+      const toasts = document.getElementById("toasts");
+      const id = `toast-${Number(alert.id)}`;
+      document.getElementById(id)?.remove();
+
+      const toast = document.createElement("div");
+      toast.id = id;
+      toast.className = `toast ${alert.level}`;
+      toast.innerHTML = `
+        <div class="toast-level">${level.label}</div>
+        <div class="alert-title">${alertTitle(alert)}</div>
+        <div class="alert-detail">${escapeHtml(alert.detail)}</div>
+        <button class="toast-close" type="button" aria-label="Đóng">×</button>`;
+      toast.querySelector("button").addEventListener("click", () => toast.remove());
+      toasts.prepend(toast);
+      while (toasts.children.length > MAX_TOASTS) toasts.lastElementChild.remove();
+      setTimeout(() => toast.remove(), level.seconds * 1000);
+    }
+
+    // Alerts already shown: id -> count. null until the first answer, so
+    // opening the page lists old alerts without popping them up.
+    let seenAlerts = null;
+    let alertInstance = null;
+
+    async function refreshAlerts() {
+      try {
+        const { instance, alerts } = await fetchJson("/api/alerts/recent");
+        if (alertInstance !== null && instance !== alertInstance) seenAlerts = new Map();
+        alertInstance = instance;
+
+        const fresh = seenAlerts === null
+          ? []
+          : alerts.filter((alert) => seenAlerts.get(alert.id) !== alert.count);
+        if (seenAlerts === null || fresh.length) renderAlerts(alerts);
+        fresh.reverse().forEach(showToast);
+        seenAlerts = new Map(alerts.map((alert) => [alert.id, alert.count]));
       } catch (error) {
         console.error(error);
       }
@@ -755,7 +937,9 @@
 
     refreshDashboard();
     refreshBiometricStatus();
+    refreshAlerts();
     setInterval(refreshDashboard, 3000);
+    setInterval(refreshAlerts, 1000);
     setInterval(refreshBiometricStatus, 700);
   </script>
 </body>

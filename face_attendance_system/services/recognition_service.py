@@ -1,5 +1,7 @@
-import numpy as np
 import json
+import logging
+
+import numpy as np
 from pathlib import Path
 from tflite_runtime.interpreter import Interpreter
 
@@ -9,7 +11,10 @@ from config import (
     EMBEDDINGS_PATH,
     RECOGNITION_THRESHOLD,
     RECOGNITION_TOP_K,
+    FACE_ALIGNMENT_ENABLED,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def l2_normalize_rows(matrix):
@@ -27,6 +32,27 @@ def score_templates(query_embedding, templates, top_k):
     k = max(1, min(top_k, similarities.shape[0]))
     top = np.partition(similarities, -k)[-k:]
     return float(np.mean(top))
+
+
+def select_mode(data, aligned):
+    """Drop people whose templates were built in the other alignment mode.
+
+    Scores between aligned and unaligned faces are meaningless, so those
+    people stay unknown (fail closed) until the templates are rebuilt.
+    """
+    usable = {}
+    for person_id, item in data.items():
+        if bool(item.get("aligned", False)) == bool(aligned):
+            usable[person_id] = item
+        else:
+            logger.error(
+                "Templates of %s were built with alignment %s but it is now %s; "
+                "ignored. Run tools/build_embeddings.py",
+                person_id,
+                "on" if item.get("aligned", False) else "off",
+                "on" if aligned else "off",
+            )
+    return usable
 
 
 def parse_embeddings_database(data):
@@ -52,7 +78,9 @@ class MobileFaceNetRecognizer:
         embeddings_path=EMBEDDINGS_PATH,
         threshold=RECOGNITION_THRESHOLD,
         top_k=RECOGNITION_TOP_K,
+        aligned=FACE_ALIGNMENT_ENABLED,
      ):
+        self.aligned = aligned
         self.model_path = str(model_path)
         self.input_size = input_size
         self.embeddings_path = Path(embeddings_path)
@@ -77,7 +105,7 @@ class MobileFaceNetRecognizer:
         with self.embeddings_path.open("r", encoding="utf-8") as file:
             data = json.load(file)
 
-        return parse_embeddings_database(data)
+        return parse_embeddings_database(select_mode(data, self.aligned))
 
     def identify(self, face_rgb):
         if not self.known_embeddings:

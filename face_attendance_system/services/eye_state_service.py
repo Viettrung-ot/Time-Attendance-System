@@ -9,7 +9,8 @@ An open eye of this user measures ~0.13-0.30 (narrow eyes), so a fixed
 threshold is not used. EyeStateTracker adapts to the person in front of the
 camera: closed = EAR below CLOSED_RATIO x open baseline, open = above
 OPEN_RATIO x baseline, anything in between is ambiguous (ignored). A static
-photo keeps a constant EAR and therefore never produces a blink.
+photo held still keeps a constant EAR. Tilting it changes the EAR: a simulated
+pitch of ~50 degrees looked closed for 5/9 enrolled images (Plan 7.2).
 """
 
 from collections import deque
@@ -24,6 +25,11 @@ from tflite_runtime.interpreter import Interpreter
 # bottom, bottom) for each eye.
 LEFT_EYE = (33, 160, 158, 133, 153, 144)
 RIGHT_EYE = (362, 385, 387, 263, 373, 380)
+# Outer eye corners and the inner edge of the upper lip (see face_ratio).
+EYE_CORNERS = (33, 263)
+UPPER_LIP = 13
+NOSE_TIP = 1
+MOUTH_CORNERS = (61, 291)
 
 
 @dataclass(frozen=True)
@@ -32,6 +38,11 @@ class EyeMeasurement:
     ear_left: float
     ear_right: float
     presence: float       # face presence probability from the model
+    # Eye line to mouth distance / eye corner distance; None if not measured.
+    face_ratio: object = None
+    # Eye centres, nose tip and mouth corners in frame pixels, for face
+    # alignment (utils/face_alignment.py); None without a reliable face.
+    face_points: object = None
 
 
 def eye_aspect_ratio(points, indices):
@@ -43,15 +54,48 @@ def eye_aspect_ratio(points, indices):
     return float(vertical / (2.0 * horizontal))
 
 
+def eye_mouth_ratio(points):
+    """Distance from the eye line to the mouth over the eye corner distance.
+
+    A blink moves only the eyelids and keeps this ratio; tilting a photo
+    squeezes the whole face and lowers it together with the EAR (Plan 7.2).
+    Independent of face size and of in-plane rotation.
+    """
+    left, right = points[EYE_CORNERS[0], :2], points[EYE_CORNERS[1], :2]
+    axis = right - left
+    width = float(np.linalg.norm(axis))
+    if width <= 1e-6:
+        return None
+    dx, dy = points[UPPER_LIP, :2] - (left + right) / 2.0
+    return float(abs(axis[0] * dy - axis[1] * dx) / (width * width))
+
+
+def alignment_points(points):
+    """(5, 2) array: eye centres, nose tip, mouth corners."""
+    return np.array(
+        [
+            (points[LEFT_EYE[0], :2] + points[LEFT_EYE[3], :2]) / 2.0,
+            (points[RIGHT_EYE[0], :2] + points[RIGHT_EYE[3], :2]) / 2.0,
+            points[NOSE_TIP, :2],
+            points[MOUTH_CORNERS[0], :2],
+            points[MOUTH_CORNERS[1], :2],
+        ]
+    )
+
+
+def square_crop_box(face, scale):
+    """(left, top, size) of the square region used by square_face_crop."""
+    size = int(round(max(face.w, face.h) * scale))
+    left = int(round(face.x + face.w / 2.0 - size / 2.0))
+    top = int(round(face.y + face.h / 2.0 - size / 2.0))
+    return left, top, size
+
+
 def square_face_crop(frame_rgb, face, scale):
     """Square crop centred on the face box, zero-padded outside the frame."""
-    size = int(round(max(face.w, face.h) * scale))
+    left, top, size = square_crop_box(face, scale)
     if size <= 0:
         return None
-    center_x = face.x + face.w / 2.0
-    center_y = face.y + face.h / 2.0
-    left = int(round(center_x - size / 2.0))
-    top = int(round(center_y - size / 2.0))
 
     frame_height, frame_width = frame_rgb.shape[:2]
     crop = np.zeros((size, size, 3), dtype=frame_rgb.dtype)
@@ -99,6 +143,7 @@ class MediaPipeEyeStateEstimator:
         points = self.interpreter.get_tensor(self.landmarks_index).reshape(-1, 3)
         presence_logit = float(self.interpreter.get_tensor(self.presence_index).reshape(-1)[0])
         presence = float(1.0 / (1.0 + np.exp(-presence_logit)))
+        left, top, size = square_crop_box(face, self.FACE_CROP_SCALE)
         ear_left = eye_aspect_ratio(points, LEFT_EYE)
         ear_right = eye_aspect_ratio(points, RIGHT_EYE)
         return EyeMeasurement(
@@ -106,6 +151,12 @@ class MediaPipeEyeStateEstimator:
             ear_left=ear_left,
             ear_right=ear_right,
             presence=presence,
+            face_ratio=eye_mouth_ratio(points),
+            face_points=(
+                alignment_points(points) * (size / self.input_size) + (left, top)
+                if presence >= EyeStateTracker.MIN_PRESENCE
+                else None
+            ),
         )
 
 
@@ -114,6 +165,10 @@ class EyeStateTracker:
 
     state() returns True (open), False (closed) or None (ambiguous / not
     enough data / no reliable face).
+
+    min_face_ratio > 0 also requires a closed frame to keep at least that
+    fraction of the open-eye eye-mouth ratio; otherwise the whole face was
+    squeezed (tilted photo) and the frame is ambiguous. 0 only measures.
     """
 
     CLOSED_RATIO = 0.65
@@ -123,19 +178,32 @@ class EyeStateTracker:
     BASELINE_PERCENTILE = 80
     MIN_BASELINE_SAMPLES = 3
 
-    def __init__(self):
+    def __init__(self, min_face_ratio=0.0):
+        self.min_face_ratio = float(min_face_ratio)
         self.values = deque(maxlen=self.BASELINE_WINDOW)
+        self.face_ratios = deque(maxlen=self.BASELINE_WINDOW)
         self.baseline = None
+        # face_ratio of the last frame relative to its open-eye median.
+        self.relative_face_ratio = None
 
     def reset(self):
         self.values.clear()
+        self.face_ratios.clear()
         self.baseline = None
+        self.relative_face_ratio = None
 
     def update(self, measurement):
+        self.relative_face_ratio = None
         if measurement is None or measurement.presence < self.MIN_PRESENCE:
             return None
 
         ear = measurement.ear
+        face_ratio = measurement.face_ratio
+        if face_ratio is not None and len(self.face_ratios) >= self.MIN_BASELINE_SAMPLES:
+            reference = float(np.median(self.face_ratios))
+            if reference > 0:
+                self.relative_face_ratio = face_ratio / reference
+
         state = None
         if len(self.values) >= self.MIN_BASELINE_SAMPLES:
             self.baseline = float(np.percentile(self.values, self.BASELINE_PERCENTILE))
@@ -148,4 +216,11 @@ class EyeStateTracker:
         # from frames that are not clearly closed.
         if state is not False:
             self.values.append(ear)
+            if face_ratio is not None:
+                self.face_ratios.append(face_ratio)
+        elif (
+            self.relative_face_ratio is not None
+            and self.relative_face_ratio < self.min_face_ratio
+        ):
+            return None
         return state

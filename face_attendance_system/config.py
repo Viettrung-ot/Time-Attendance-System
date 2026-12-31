@@ -32,6 +32,7 @@ DEVICE_MAX_BODY_BYTES = 4096
 
 FINGERPRINT_PERSON_MAP = {
     1: "trung",
+    2: "duong",
 }
 
 # 2FA window: the fingerprint is accepted only if the matched, live face was
@@ -78,6 +79,19 @@ LIVENESS_BLINK_TARGETS = (1,)
 # MediaPipe: provisional value, to be tuned from the eye trace log.
 LIVENESS_MIN_FACE_WIDTH = 140 if LIVENESS_EYE_BACKEND == "haar" else 80
 
+# Tilted-photo guard: a closed-eye frame only counts if the eye-mouth ratio
+# keeps at least this fraction of its open-eye value ("face_ratio" of the
+# "eyes" events). Measured 2026-12-29: 13 real closed-eye frames of 5 blinks
+# 0.908-0.969 (one person); 68/70 closed-looking frames of simulated tilted
+# photos below 0.87 (Plan 7.2). 0 = measure and log only.
+LIVENESS_MIN_FACE_RATIO = float(os.getenv("LIVENESS_MIN_FACE_RATIO", "0.87"))
+
+# Each blink also needs one closed frame with the EAR below this fraction of
+# the open baseline. Measured 2026-12-29: 8 real blinks reached 0.09-0.26, the
+# photo frames that got past the guard above stayed >= 0.40. Costs about 6% of
+# the older genuine sessions a second blink (Plan 7.2). 0 = off.
+LIVENESS_DEEP_CLOSED_RATIO = float(os.getenv("LIVENESS_DEEP_CLOSED_RATIO", "0.35"))
+
 # How long a passed blink challenge stays valid while the same single face
 # track continues (losing the face, a second face or an IoU jump resets it).
 LIVENESS_SESSION_MAX_SECONDS = 20.0
@@ -98,6 +112,14 @@ DATASET_DIR = BASE_DIR / "datasets" / "faces"
 
 FACE_CROP_SIZE = 112
 FACE_CROP_MARGIN = 0.20
+
+# Warp the face to the MobileFaceNet reference position with the MediaPipe
+# landmarks before recognition (utils/face_alignment.py, Plan 7.3). The
+# templates must be built in the same mode: after changing this, run
+# tools/build_embeddings.py and restart. 0 = old box crop.
+FACE_ALIGNMENT_ENABLED = os.getenv("FACE_ALIGNMENT_ENABLED", "1").lower() not in {
+    "0", "false", "no", "off",
+}
 
 RECOGNITION_THRESHOLD = 0.65
 RECOGNIZE_EVERY_N_FRAMES = 6

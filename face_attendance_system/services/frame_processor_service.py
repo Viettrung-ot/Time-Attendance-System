@@ -7,6 +7,7 @@ import uuid
 
 import cv2
 
+from utils.face_alignment import align_face
 from utils.image_utils import (
     crop_face_rgb,
     resize_face_for_mobilefacenet,
@@ -18,6 +19,7 @@ from config import (
     STABLE_ID_THRESHOLD,
     PERF_LOG_INTERVAL_SECONDS,
     )
+from services.alert_service import AlertService
 from services.biometric_log_service import NullLogger
 from services.identity_state_service import (
     REASON_FACE_NOT_READY,
@@ -41,6 +43,8 @@ class FrameProcessorService:
         identity_state_service=None,
         active_liveness_service=None,
         event_logger=None,
+        landmark_estimator=None,
+        alert_service=None,
     ):
         if detector_every_n_frames < 1:
             raise ValueError("detector_every_n_frames must be >= 1")
@@ -55,6 +59,9 @@ class FrameProcessorService:
         self.min_face_confidence_for_recognition = min_face_confidence_for_recognition
         self.identity_state_service = identity_state_service
         self.active_liveness_service = active_liveness_service
+        # Not None -> recognize landmark-aligned faces (Plan 7.3): an object
+        # with measure(frame_rgb, face) -> EyeMeasurement.
+        self.landmark_estimator = landmark_estimator
         self.identity_history = deque(maxlen=STABLE_ID_WINDOW)
 
         self.stop_event = threading.Event()
@@ -71,6 +78,7 @@ class FrameProcessorService:
         }
         self.last_liveness = None
         self.event_logger = event_logger or NullLogger()
+        self.alert_service = alert_service or AlertService()
         self._last_logged_faces = None
         self._last_logged_liveness = None
         self._last_perf_log = 0.0
@@ -85,6 +93,13 @@ class FrameProcessorService:
         self.session_person_id = None
         self.session_id = None
         self.session_passed_at = None
+        # True once the locked person was recognized on a frame with closed
+        # eyes: the blink then belongs to that person (see _update_liveness).
+        self.blink_verified = False
+        # Any closed-eye frame since the challenge started (alerts only).
+        self._eyes_closed_seen = False
+        # Alert code -> start time, None once raised (see _alert_if_sustained).
+        self._alert_since = {}
         self._liveness_epoch = None
 
     def _log_faces(self, faces):
@@ -295,10 +310,30 @@ class FrameProcessorService:
         self.session_person_id = None
         self.session_id = None
         self.session_passed_at = None
+        self.blink_verified = False
+        self._eyes_closed_seen = False
         if self.identity_state_service is not None:
             self.identity_state_service.reset(REASON_FACE_NOT_READY)
 
-    def _invalidate_session(self, reason, instruction):
+    # A single misdetected frame must not raise an alert (Plan 7.4).
+    MULTIPLE_FACES_ALERT_SECONDS = 1.0
+    UNKNOWN_FACE_ALERT_SECONDS = 3.0
+
+    def _alert_if_sustained(self, code, active, seconds):
+        """Raise the alert once per period in which ``active`` stays true."""
+        if not active:
+            self._alert_since.pop(code, None)
+            return
+        now = time.monotonic()
+        since = self._alert_since.setdefault(code, now)
+        if since is not None and now - since >= seconds:
+            self._alert_since[code] = None
+            self.alert_service.add(code)
+
+    def _invalidate_session(self, reason, instruction, other_person=None):
+        self.alert_service.add(
+            reason, person=self.session_person_id, other_person=other_person
+        )
         if self.active_liveness_service is not None:
             self.active_liveness_service.invalidate(instruction)
             self.last_liveness = self.active_liveness_service.snapshot()
@@ -314,6 +349,9 @@ class FrameProcessorService:
           WAITING   : recognize; the challenge may only start once the vote
                       is a stable enrolled person ("recognize first").
           CHALLENGE : that person is locked as session_person_id.
+                      A frame with closed eyes must be recognized as that
+                      person (blink_verified), otherwise the blink came from
+                      someone else (photo -> stranger blinks -> photo).
           PASSED    : only the locked person can be published.
         Any session reset (face lost, second face, IoU jump, timeout, cap,
         identity change) clears the vote and the published identity.
@@ -326,6 +364,20 @@ class FrameProcessorService:
             waiting_instruction = "Không nhận diện được khuôn mặt"
         else:
             waiting_instruction = "Đang nhận diện khuôn mặt..."
+
+        self._alert_if_sustained(
+            "multiple_faces",
+            len(confident_indices) > 1,
+            self.MULTIPLE_FACES_ALERT_SECONDS,
+        )
+        self._alert_if_sustained(
+            "face_not_recognized",
+            len(confident_indices) == 1
+            and len(self.identity_history) >= STABLE_ID_THRESHOLD
+            and not vote_matched
+            and self.session_person_id is None,
+            self.UNKNOWN_FACE_ALERT_SECONDS,
+        )
 
         liveness_started = time.perf_counter()
         if len(confident_indices) == 1:
@@ -366,6 +418,7 @@ class FrameProcessorService:
                 boxes=[list(box) for box in active_result.eye_boxes],
                 ear=active_result.ear,
                 ear_baseline=active_result.ear_baseline,
+                face_ratio=active_result.face_ratio,
                 blink=f"{active_result.blink_count}/{active_result.blink_target}",
                 face_w=face.w,
                 ms=round(self.performance["liveness_ms"], 1),
@@ -379,6 +432,18 @@ class FrameProcessorService:
         if status not in self.TRACKED_LIVENESS_STATUSES:
             self._reset_identity(f"liveness_{status.lower()}")
         elif epoch_changed:
+            if (
+                active_result.reset_reason == "challenge_timeout"
+                and self.session_person_id is not None
+            ):
+                # A still photo never closes its eyes; a person who ran out
+                # of time usually did, only too briefly (Plan 7.4).
+                self.alert_service.add(
+                    "challenge_incomplete"
+                    if self._eyes_closed_seen
+                    else "challenge_no_blink",
+                    person=self.session_person_id,
+                )
             self._reset_identity(
                 "liveness_session_reset",
                 liveness_reason=active_result.reset_reason,
@@ -402,6 +467,26 @@ class FrameProcessorService:
                 )
                 return
 
+        if status == "CHALLENGE" and active_result.eyes_detected == 0:
+            self._eyes_closed_seen = True
+
+        if active_result.phase == "WAIT_CLOSE" and active_result.eyes_detected > 0:
+            # Eyes (still) open before the blink: an earlier single closed
+            # frame was noise and must not vouch for a later blink.
+            self.blink_verified = False
+
+        if (
+            active_result.is_real
+            and self.session_passed_at is None
+            and not self.blink_verified
+        ):
+            self._invalidate_session(
+                "blink_not_by_locked_person",
+                "Người chớp mắt không khớp, thực hiện lại",
+            )
+            self.latest_liveness_results = {}
+            return
+
         if active_result.is_real and self.session_passed_at is None:
             self.session_passed_at = time.time()
             self.event_logger.log("session_passed", session_id=self.session_id)
@@ -416,6 +501,20 @@ class FrameProcessorService:
             # face_not_ready; do not overwrite that reason (it drives the
             # ESP32 LCD text: "Nhin vao camera" vs "Chop mat truoc").
             self.identity_state_service.reset(REASON_LIVENESS_NOT_PASSED)
+
+    def _face_for_recognition(self, frame_rgb, face, liveness_result):
+        """112x112 model input, or None when the face cannot be used."""
+        if self.landmark_estimator is None:
+            face_crop = crop_face_rgb(frame_rgb, face, FACE_CROP_MARGIN)
+            return resize_face_for_mobilefacenet(face_crop, FACE_CROP_SIZE)
+
+        # The MediaPipe blink challenge already ran the landmark model on this
+        # frame; without it (liveness off, Haar backend) run it here.
+        points = getattr(liveness_result, "face_points", None)
+        if getattr(self.active_liveness_service, "eye_state_estimator", None) is None:
+            measurement = self.landmark_estimator.measure(frame_rgb, face)
+            points = measurement.face_points if measurement is not None else None
+        return align_face(frame_rgb, points)
 
     def analyze_frame(self, frame_rgb):
         """Detect -> liveness -> recognition for one frame.
@@ -447,9 +546,16 @@ class FrameProcessorService:
         if self.active_liveness_service is not None:
             self._update_liveness(frame_rgb, faces, confident_indices)
 
-        if (
-            self.recognition_service is None
-            or frame_index % self._recognition_interval() != 0
+        # Always recognize a closed-eye frame of the challenge until the blink
+        # is attributed to the locked person.
+        verify_blink = any(
+            result.status == "CHALLENGE"
+            and result.eyes_detected == 0
+            and not self.blink_verified
+            for result in self.latest_liveness_results.values()
+        )
+        if self.recognition_service is None or (
+            frame_index % self._recognition_interval() != 0 and not verify_blink
         ):
             return
 
@@ -467,8 +573,7 @@ class FrameProcessorService:
                 ):
                     continue
 
-            face_crop = crop_face_rgb(frame_rgb, face, FACE_CROP_MARGIN)
-            face_crop = resize_face_for_mobilefacenet(face_crop, FACE_CROP_SIZE)
+            face_crop = self._face_for_recognition(frame_rgb, face, liveness_result)
 
             if face_crop is None:
                 continue
@@ -479,6 +584,13 @@ class FrameProcessorService:
                 time.perf_counter() - recognition_started
             ) * 1000.0
             stable_result = self.get_stable_identity(result)
+
+            if (
+                verify_blink
+                and result["matched"]
+                and result["person_id"] == self.session_person_id
+            ):
+                self.blink_verified = True
 
             if (
                 stable_result["matched"]
@@ -502,6 +614,7 @@ class FrameProcessorService:
                 self._invalidate_session(
                     "identity_changed",
                     "Phát hiện đổi người, thực hiện lại",
+                    other_person=stable_result["person_id"],
                 )
                 return
 
@@ -591,6 +704,7 @@ class FrameProcessorService:
             except Exception as error:
                 self.last_error = str(error)
                 self.event_logger.log("error", message=str(error))
+                self.alert_service.add("camera_error")
                 logger.exception("Error in frame processing thread: %s", error)
                 time.sleep(1)
 
