@@ -32,6 +32,7 @@ DEVICE_MAX_BODY_BYTES = 4096
 
 FINGERPRINT_PERSON_MAP = {
     1: "trung",
+    2: "duong",
 }
 
 # 2FA window: the fingerprint is accepted only if the matched, live face was
@@ -111,6 +112,14 @@ DATASET_DIR = BASE_DIR / "datasets" / "faces"
 
 FACE_CROP_SIZE = 112
 FACE_CROP_MARGIN = 0.20
+
+# Warp the face to the MobileFaceNet reference position with the MediaPipe
+# landmarks before recognition (utils/face_alignment.py, Plan 7.3). The
+# templates must be built in the same mode: after changing this, run
+# tools/build_embeddings.py and restart. 0 = old box crop.
+FACE_ALIGNMENT_ENABLED = os.getenv("FACE_ALIGNMENT_ENABLED", "1").lower() not in {
+    "0", "false", "no", "off",
+}
 
 RECOGNITION_THRESHOLD = 0.65
 RECOGNIZE_EVERY_N_FRAMES = 6

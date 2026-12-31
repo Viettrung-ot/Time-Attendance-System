@@ -355,6 +355,40 @@ Hiện trạng (2026-11-28): app chạy tay qua SSH (`./.venv/bin/python app.py`
 * **Đã sửa — `requirements.txt` lệch môi trường chạy:** thiếu index của PyTorch (không cài được `torch==2.12.0+cpu`), sai phiên bản numpy/opencv, thiếu `picamera2`, `rpi-libcamera` và công cụ build. Nay khớp 1:1 với `.venv` đang chạy; **chưa thử `make setup` trên máy sạch**.
 * **Vận hành:** ngày 23/12 Pi không có mạng 28 phút đến khi cắm dây LAN (wlan0 không kết nối) → giờ sai, mọi lượt quét bị từ chối. Phải cấu hình và thử WiFi/hotspot trước buổi demo.
 
+### 7.3. Căn chỉnh khuôn mặt trước khi nhận diện (2026-12-30, nhánh `feat/face-alignment`)
+* **Phát hiện:** khi có người thứ hai (`duong`, 30 ảnh), so ảnh người này với mẫu của `trung` như một người lạ thì **21/30 ảnh ≥ 0,65** (trung vị 0,72) → người chưa đăng ký có thể bị nhận nhầm. Trước đó chỉ có 1 người đăng ký nên không đo được. Lớp vân tay vẫn chặn chấm công hộ.
+* **Nguyên nhân:** MobileFaceNet cần mặt đã căn chỉnh theo 5 điểm chuẩn ArcFace, code chỉ cắt khung mặt rồi bóp về 112×112.
+* **Đã sửa:** `utils/face_alignment.py` dùng landmark MediaPipe mà bước chớp mắt đã tính trên cùng khung hình (không chạy thêm mô hình). Không có landmark tin cậy → không nhận diện khung đó. Ngưỡng 0,65 **giữ nguyên**. Mẫu ghi cờ `aligned`; mẫu khác chế độ bị bỏ qua (fail-closed). Quay về cách cũ: `FACE_ALIGNMENT_ENABLED=0`, chạy `tools/build_embeddings.py`, khởi động lại.
+* **Đo trên ảnh đăng ký (2 người, mỗi người 30 ảnh):**
+
+| | Cắt khung (cũ) | Căn chỉnh |
+|---|---|---|
+| Người lạ vượt 0,65 (hai chiều) | 21/30 và 21/30 | 0/28 và 0/30 |
+| Độ giống chéo cao nhất | 0,78 | 0,43 |
+| Độ giống với chính mình, thấp nhất (leave-one-out) | 0,79 | 0,875 |
+
+* Ảnh cũ bị bóp vuông được trả lại tỉ lệ 1,32 (trung vị cao/rộng khung mặt trong log); `collect_faces.py` nay lưu ảnh đúng tỉ lệ, độ phân giải gốc.
+* **Giới hạn:** mới 2 người; mỗi người một buổi chụp, một điều kiện sáng; ảnh đo và ảnh mẫu cùng buổi. Ảnh nghiêng với cách mới **chưa thử**.
+* **Thử trước camera 2026-12-30, 21:53–22:24** (2 người, log `logs/measurements/20261230/biometric_20261230_215320.jsonl` và `..._221739.jsonl`; người dùng chốt dừng test ở đây, số lượt ít hơn kế hoạch):
+  * Người thật: 20 phiên vượt (`duong` 11, `trung` 9), 0 phiên hết giờ, 5 phiên bị hủy do di chuyển. Thời gian chớp mắt trung vị 3,9 s, dài nhất 11,5 s, 14/20 phiên ≤ 6 s (chớp quá nhanh chỉ được 1 khung nhắm thì phải làm lại).
+  * Nhận diện sau khi khóa danh tính: 534 lần, đúng 531, `unknown` 3, nhầm sang người kia 0.
+  * Chấm công đúng người: 2/2 (mỗi người 1). Mặt người này + vân tay người kia: chặn 4/4 (`trung` + vân tay `duong` 3, ngược lại 1). Ngón chưa đăng ký: 1/1 báo `fingerprint_no_match`. Hai lượt `fingerprint_no_match` khác là ngón đã đăng ký đặt chưa tốt, quét lại thì được.
+  * Ảnh `trung` trên điện thoại: 0/4 phiên vượt. Trong đó 1 lượt tráo đủ bước (ảnh → `duong` chớp mắt → ảnh): phiên bị hủy khi đổi người, `duong` vượt với đúng tên mình, ảnh giơ lại bị hủy tiếp.
+  * Hai người cùng đứng trước camera ~40 s: không thử thách nào bắt đầu được.
+  * Trong lúc thử thách: 5,2 FPS; phát hiện mặt 301 ms, liveness 46 ms, nhận diện 83 ms; `/api/log` trung vị 30 ms (9 lượt).
+  * **Chưa thử được:** luật `blink_not_by_locked_person` với người thứ hai (lượt tráo bị chặn sớm hơn vì khung mặt nhảy hoặc có hai mặt), ảnh nghiêng với cách căn chỉnh mới.
+
+### 7.4. Cảnh báo trên dashboard (2026-12-30, nhánh `feat/face-alignment`)
+* `services/alert_service.py` giữ 30 cảnh báo gần nhất trong RAM (khởi động lại là mất, nhưng mỗi cảnh báo được ghi vào log JSONL, sự kiện `alert`); `GET /api/alerts/recent`. Dashboard hỏi mỗi giây: thông báo nổi tự ẩn sau 8–15 s và khối "Cảnh Báo Gần Đây". Cảnh báo **chỉ để hiển thị**, không đổi quyết định liveness, nhận diện hay chấm công.
+* **Nghi gian lận (đỏ):** chấm công hộ (`face_mismatch`), người nhắm mắt không khớp người đã khóa, đổi người giữa phiên, hết giờ mà không nhắm mắt lần nào (nghi ảnh tĩnh), yêu cầu phát lại, sai chữ ký hoặc thiết bị lạ.
+* **Cảnh báo (vàng):** chớp mắt chưa đạt, không nhận ra mặt ≥ 3 s, nhiều mặt ≥ 1 s, vân tay không khớp, ID chưa gán tên, quét khi chưa có mặt hoặc chưa chớp mắt, giờ ESP32 lệch, lỗi camera.
+* **Căn cứ chọn dấu hiệu "nghi ảnh tĩnh":** log 29/12 có 12 phiên hết giờ: 8 phiên ảnh đều **không có khung nhắm mắt nào**, 4 phiên người thật đều có 1–3 khung. Số khung nghiêng (`face_ratio` < 0,87) bị loại vì không tách được hai nhóm. Người thật đứng yên không chớp mắt 12 s vẫn bị báo, nên câu chữ là "nghi".
+* **LCD và lỗi đăng ký (2026-12-31, cần nạp lại ESP32):**
+  * Lúc rảnh, ESP32 hỏi `GET /api/alerts/lcd` mỗi 2 s và hiện cảnh báo khuôn mặt mới nhất (cũ hơn 10 s thì bỏ qua). Chữ do Pi gửi (`AlertType.lcd`, 2 dòng × 16 ký tự, không có tên người) → đổi câu chữ không cần nạp lại. Nghi gian lận thì nháy đèn nền 2 lần. Pi không trả lời → hỏi lại sau 15 s, timeout 0,5 s.
+  * `face_mismatch` trên LCD đổi từ "Mat khong khop / Tu choi" thành "! NGHI GIAN LAN / Mat khong khop".
+  * Đăng ký vân tay lỗi → ESP32 gửi `POST /api/enroll-failed` (ký HMAC, chung `sequence` với `/api/log`) → dashboard hiện "Đăng ký vân tay lỗi". Chỉ gửi một lần; mất mạng thì chỉ LCD hiện.
+  * Đã biên dịch cả hai môi trường `local` và `era` trên Pi; **chưa chạy trên ESP32 thật**.
+
 ---
 
 ## 8. Kế Hoạch Kiểm Thử Tự Động Toàn Diện (Verification Plan)
@@ -452,7 +486,7 @@ Mục tiêu: chứng minh **toàn bộ luồng chấm công** chạy đúng trê
 | D3 | Không ai trước camera, quét vân tay A | `face_not_ready` | Nhin vao camera |
 | D4 | A trước camera nhưng chưa chớp mắt, quét vân tay A | `liveness_not_passed` | Chop mat truoc |
 | D5 | A `PASSED`, rời khỏi khung hình, quét sau 1 s / sau 3 s | `face_not_ready` | Nhin vao camera |
-| D6 | A `PASSED`, quét vân tay B | `face_mismatch` | Mat khong khop |
+| D6 | A `PASSED`, quét vân tay B | `face_mismatch` | ! NGHI GIAN LAN / Mat khong khop |
 | D7 | Người lạ C trước camera, quét vân tay A | `face_unknown` hoặc thử thách không bắt đầu → `face_not_ready`/`liveness_not_passed` | Từ chối |
 | D8 | A `PASSED`, quét ngón chưa đăng ký | `fingerprint_no_match` | Van tay khong khop |
 | D9 | A `PASSED`, quét ngón có trên AS608 nhưng chưa gán người trên Pi | `unknown_fingerprint_id` | Van tay chua gan |

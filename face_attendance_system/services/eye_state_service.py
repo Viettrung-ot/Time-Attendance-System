@@ -28,6 +28,8 @@ RIGHT_EYE = (362, 385, 387, 263, 373, 380)
 # Outer eye corners and the inner edge of the upper lip (see face_ratio).
 EYE_CORNERS = (33, 263)
 UPPER_LIP = 13
+NOSE_TIP = 1
+MOUTH_CORNERS = (61, 291)
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,9 @@ class EyeMeasurement:
     presence: float       # face presence probability from the model
     # Eye line to mouth distance / eye corner distance; None if not measured.
     face_ratio: object = None
+    # Eye centres, nose tip and mouth corners in frame pixels, for face
+    # alignment (utils/face_alignment.py); None without a reliable face.
+    face_points: object = None
 
 
 def eye_aspect_ratio(points, indices):
@@ -65,15 +70,32 @@ def eye_mouth_ratio(points):
     return float(abs(axis[0] * dy - axis[1] * dx) / (width * width))
 
 
+def alignment_points(points):
+    """(5, 2) array: eye centres, nose tip, mouth corners."""
+    return np.array(
+        [
+            (points[LEFT_EYE[0], :2] + points[LEFT_EYE[3], :2]) / 2.0,
+            (points[RIGHT_EYE[0], :2] + points[RIGHT_EYE[3], :2]) / 2.0,
+            points[NOSE_TIP, :2],
+            points[MOUTH_CORNERS[0], :2],
+            points[MOUTH_CORNERS[1], :2],
+        ]
+    )
+
+
+def square_crop_box(face, scale):
+    """(left, top, size) of the square region used by square_face_crop."""
+    size = int(round(max(face.w, face.h) * scale))
+    left = int(round(face.x + face.w / 2.0 - size / 2.0))
+    top = int(round(face.y + face.h / 2.0 - size / 2.0))
+    return left, top, size
+
+
 def square_face_crop(frame_rgb, face, scale):
     """Square crop centred on the face box, zero-padded outside the frame."""
-    size = int(round(max(face.w, face.h) * scale))
+    left, top, size = square_crop_box(face, scale)
     if size <= 0:
         return None
-    center_x = face.x + face.w / 2.0
-    center_y = face.y + face.h / 2.0
-    left = int(round(center_x - size / 2.0))
-    top = int(round(center_y - size / 2.0))
 
     frame_height, frame_width = frame_rgb.shape[:2]
     crop = np.zeros((size, size, 3), dtype=frame_rgb.dtype)
@@ -121,6 +143,7 @@ class MediaPipeEyeStateEstimator:
         points = self.interpreter.get_tensor(self.landmarks_index).reshape(-1, 3)
         presence_logit = float(self.interpreter.get_tensor(self.presence_index).reshape(-1)[0])
         presence = float(1.0 / (1.0 + np.exp(-presence_logit)))
+        left, top, size = square_crop_box(face, self.FACE_CROP_SCALE)
         ear_left = eye_aspect_ratio(points, LEFT_EYE)
         ear_right = eye_aspect_ratio(points, RIGHT_EYE)
         return EyeMeasurement(
@@ -129,6 +152,11 @@ class MediaPipeEyeStateEstimator:
             ear_right=ear_right,
             presence=presence,
             face_ratio=eye_mouth_ratio(points),
+            face_points=(
+                alignment_points(points) * (size / self.input_size) + (left, top)
+                if presence >= EyeStateTracker.MIN_PRESENCE
+                else None
+            ),
         )
 
 

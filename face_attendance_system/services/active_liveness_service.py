@@ -1,6 +1,6 @@
 """Lightweight active blink challenge using OpenCV's eye cascade."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import secrets
 import threading
 import time
@@ -30,6 +30,8 @@ class ActiveLivenessResult:
     # Eye-mouth ratio relative to open eyes: ~1 for a blink, lower when a
     # photo is tilted (EyeStateTracker).
     face_ratio: object = None
+    # Landmarks of this frame for face alignment (EyeMeasurement.face_points).
+    face_points: object = field(default=None, compare=False)
     # Why the last reset happened (no_face, multiple_faces, iou_jump,
     # challenge_timeout, session_cap, invalidated) and, for iou_jump, the
     # IoU between the previous and the current face box (Plan 8.4.5).
@@ -75,6 +77,7 @@ class ActiveLivenessService:
         # only narrows the eyes. MediaPipe backend only; 0 disables it.
         self.deep_closed_ratio = float(deep_closed_ratio)
         self._deep_closed = False
+        self._face_points = None
         self.session_max_seconds = (
             self.DEFAULT_SESSION_MAX_SECONDS
             if session_max_seconds is None
@@ -166,6 +169,9 @@ class ActiveLivenessService:
             if self.eye_state_estimator is not None:
                 eye_state = self._eye_tracker.update(measurement)
                 self._ear = measurement.ear if measurement is not None else None
+                self._face_points = (
+                    measurement.face_points if measurement is not None else None
+                )
                 # Keep eyes_detected meaningful for logs/dashboard:
                 # 2 = open, 0 = closed, 1 = ambiguous.
                 eyes_detected = {True: 2, False: 0, None: 1}[eye_state]
@@ -367,6 +373,7 @@ class ActiveLivenessService:
         self._eye_boxes = ()
         self._eye_tracker.reset()
         self._ear = None
+        self._face_points = None
         self._reset_challenge(reason, iou)
         self._status = "NO_FACE"
         self._instruction = "Đưa một khuôn mặt vào camera"
@@ -384,6 +391,7 @@ class ActiveLivenessService:
             reset_reason=self._reset_reason,
             reset_iou=self._reset_iou,
             phase=self._phase,
+            face_points=self._face_points,
             face_ratio=(
                 None
                 if self._eye_tracker.relative_face_ratio is None

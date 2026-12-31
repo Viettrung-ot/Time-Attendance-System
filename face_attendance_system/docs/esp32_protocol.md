@@ -57,6 +57,17 @@ Header `X-Idempotent-Replay: true` cho biết đây là kết quả đã lưu c�
 
 Lỗi: 401 `{"error":"unauthorized","reason":...}` với `reason` là một trong `bad_signature`, `timestamp_out_of_window`, `sequence_replay`, `stale_boot_id`, `unknown_device`, `invalid_*`. Ngoài ra có 400 (payload sai) và 503 (server chưa cấu hình secret).
 
+### Hai endpoint phụ
+
+* `GET /api/alerts/lcd` (không cần ký): cảnh báo khuôn mặt mới nhất cho LCD. Không có thì `{"key": null}`.
+
+  ```json
+  {"key": "0da9c0c6-4-1", "age": 1.2, "level": "danger", "line1": "! NGHI DUNG ANH", "line2": "Hay chop mat"}
+  ```
+
+  `key` đổi khi có cảnh báo mới; `age` tính bằng giây. Chỉ để hiển thị, không dùng để quyết định chấm công.
+* `POST /api/enroll-failed`: báo lỗi đăng ký vân tay. Header và chữ ký giống `/api/log`, dùng chung `X-Sequence`. Body: `{"type": "enroll_failed", "enroll_id": 2, "error": "mismatch"}`; mã `error` xem `ENROLL_ERRORS` trong `services/alert_service.py`.
+
 ## 4. Code tham chiếu (Arduino core cho ESP32)
 
 ```cpp

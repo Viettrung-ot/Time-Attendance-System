@@ -33,6 +33,10 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from config import (
     DATASET_DIR,
     EMBEDDINGS_PATH,
+    FACE_ALIGNMENT_ENABLED,
+    FACE_CROP_MARGIN,
+    FACE_CROP_SIZE,
+    FACE_LANDMARKER_MODEL_PATH,
     ENROLL_MIN_SIMILARITY,
     RECOGNITION_THRESHOLD,
     RECOGNITION_TOP_K,
@@ -42,7 +46,16 @@ from services.recognition_service import (
     l2_normalize_rows,
     score_templates,
 )
+from services.eye_state_service import MediaPipeEyeStateEstimator
+from services.face_types import FaceDetection
+from utils.face_alignment import align_face
 from utils.face_quality import assess_face_quality
+from utils.image_utils import resize_face_for_mobilefacenet
+
+# Images collected before Plan 7.3 were squeezed to 112x112. The YOLO face box
+# has a median height/width of 1.32 (p5-p95 1.24-1.53, logs of 2026-12-20/29);
+# alignment needs the proportions back.
+LEGACY_BOX_ASPECT = 1.32
 
 
 def parse_args():
@@ -74,6 +87,32 @@ def load_face_rgb(image_path):
         return None
 
     return cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+
+
+def model_input(image_rgb, landmark_estimator):
+    """112x112 input as at runtime; None if no reliable landmarks.
+
+    An enrollment image is the face box plus FACE_CROP_MARGIN on every side.
+    """
+    if landmark_estimator is None:
+        return resize_face_for_mobilefacenet(image_rgb, FACE_CROP_SIZE)
+
+    height, width = image_rgb.shape[:2]
+    if (height, width) == (FACE_CROP_SIZE, FACE_CROP_SIZE):
+        height = int(round(width * LEGACY_BOX_ASPECT))
+        image_rgb = cv2.resize(image_rgb, (width, height))
+    scale = 1.0 + 2.0 * FACE_CROP_MARGIN
+    face = FaceDetection(
+        x=int(round(width * FACE_CROP_MARGIN / scale)),
+        y=int(round(height * FACE_CROP_MARGIN / scale)),
+        w=int(round(width / scale)),
+        h=int(round(height / scale)),
+        confidence=1.0,
+    )
+    measurement = landmark_estimator.measure(image_rgb, face)
+    if measurement is None:
+        return None
+    return align_face(image_rgb, measurement.face_points)
 
 
 def mean_direction(embeddings):
@@ -128,7 +167,7 @@ def describe(values):
     )
 
 
-def build_person(person_dir, recognizer, args):
+def build_person(person_dir, recognizer, args, landmark_estimator=None):
     image_paths = []
     embeddings = []
     quality_rejected = []
@@ -143,13 +182,20 @@ def build_person(person_dir, recognizer, args):
             continue
 
         if not args.skip_quality:
-            quality = assess_face_quality(face_rgb)
+            quality = assess_face_quality(
+                resize_face_for_mobilefacenet(face_rgb, FACE_CROP_SIZE)
+            )
             if not quality.ok:
                 quality_rejected.append((image_path.name, quality.reasons))
                 continue
 
+        face_input = model_input(face_rgb, landmark_estimator)
+        if face_input is None:
+            quality_rejected.append((image_path.name, ["no_landmarks"]))
+            continue
+
         image_paths.append(image_path)
-        embeddings.append(recognizer.get_embedding(face_rgb))
+        embeddings.append(recognizer.get_embedding(face_input))
 
     print(f"  images: {total_images}  passed quality gate: {len(embeddings)}")
     for name, reasons in quality_rejected:
@@ -184,6 +230,7 @@ def build_person(person_dir, recognizer, args):
 
     return {
         "person_id": person_dir.name,
+        "aligned": landmark_estimator is not None,
         "embedding": mean_direction(templates).tolist(),
         "embeddings": templates.tolist(),
         "source_images": [image_paths[index].name for index in accepted],
@@ -192,6 +239,27 @@ def build_person(person_dir, recognizer, args):
             + [image_paths[index].name for index, _ in rejected]
         ),
     }
+
+
+def print_cross_scores(database):
+    """Highest score of every person's images against everyone else: what a
+    stranger who looks like them would get (must stay below the threshold)."""
+    for person_id, item in database.items():
+        for other_id, other in database.items():
+            if other_id == person_id:
+                continue
+            templates = np.asarray(other["embeddings"], dtype=np.float32)
+            scores = np.array(
+                [
+                    score_templates(np.asarray(e, dtype=np.float32), templates, RECOGNITION_TOP_K)
+                    for e in item["embeddings"]
+                ]
+            )
+            above = int(np.sum(scores >= RECOGNITION_THRESHOLD))
+            print(
+                f"  {person_id} vs {other_id}: {describe(scores)}  "
+                f">= {RECOGNITION_THRESHOLD}: {above}/{len(scores)}"
+            )
 
 
 def write_database(database):
@@ -225,11 +293,17 @@ def iter_person_dirs(dataset_dir):
 def main():
     args = parse_args()
     recognizer = MobileFaceNetRecognizer()
+    landmark_estimator = (
+        MediaPipeEyeStateEstimator(FACE_LANDMARKER_MODEL_PATH)
+        if FACE_ALIGNMENT_ENABLED
+        else None
+    )
+    print(f"Face alignment: {'on' if landmark_estimator else 'off'}")
     database = {}
 
     for person_dir in iter_person_dirs(DATASET_DIR):
         print(f"Building templates for: {person_dir.name}")
-        entry = build_person(person_dir, recognizer, args)
+        entry = build_person(person_dir, recognizer, args, landmark_estimator)
 
         if entry is None:
             print(f"  no valid images for: {person_dir.name}")
@@ -238,6 +312,7 @@ def main():
         database[person_dir.name] = entry
 
     print(f"Total people: {len(database)}")
+    print_cross_scores(database)
 
     if args.dry_run:
         print("Dry run: embeddings file not written")

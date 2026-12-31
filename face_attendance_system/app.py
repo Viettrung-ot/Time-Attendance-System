@@ -36,6 +36,7 @@ from config import (
     LIVENESS_SESSION_MAX_SECONDS,
     OPENCV_NUM_THREADS,
     LIVENESS_BLINK_TARGETS,
+    FACE_ALIGNMENT_ENABLED,
     LIVENESS_DEEP_CLOSED_RATIO,
     LIVENESS_MIN_FACE_RATIO,
     LIVENESS_MIN_FACE_WIDTH,
@@ -51,6 +52,7 @@ from services.eye_state_service import MediaPipeEyeStateEstimator
 import cv2
 from services.biometric_log_service import BiometricEventLogger
 
+from services.alert_service import AlertService
 from services.attendance_service import AttendanceService
 from services.recognition_service import MobileFaceNetRecognizer
 from services.camera_service import CameraService
@@ -106,14 +108,20 @@ def create_app():
     if RECOGNITION_ENABLED:
         recognition_service = MobileFaceNetRecognizer()
 
+    # One MediaPipe landmark model shared by the blink challenge and the face
+    # alignment; both run in the frame processor thread.
+    landmark_estimator = None
+    if FACE_ALIGNMENT_ENABLED or (
+        ACTIVE_LIVENESS_ENABLED and LIVENESS_EYE_BACKEND == "mediapipe"
+    ):
+        landmark_estimator = MediaPipeEyeStateEstimator(FACE_LANDMARKER_MODEL_PATH)
+
     active_liveness_service = None
     if ACTIVE_LIVENESS_ENABLED:
         # Fail-closed: a missing landmark model stops the app instead of
         # silently falling back to the weaker cascade.
         eye_state_estimator = (
-            MediaPipeEyeStateEstimator(FACE_LANDMARKER_MODEL_PATH)
-            if LIVENESS_EYE_BACKEND == "mediapipe"
-            else None
+            landmark_estimator if LIVENESS_EYE_BACKEND == "mediapipe" else None
         )
         active_liveness_service = ActiveLivenessService(
             session_max_seconds=LIVENESS_SESSION_MAX_SECONDS,
@@ -137,6 +145,7 @@ def create_app():
         detector_every_n_frames=DETECTOR_EVERY_N_FRAMES,
         recognition_enabled=RECOGNITION_ENABLED,
         recognition_threshold=RECOGNITION_THRESHOLD,
+        face_alignment=FACE_ALIGNMENT_ENABLED,
         recognition_top_k=RECOGNITION_TOP_K,
         recognize_every_n_frames=RECOGNIZE_EVERY_N_FRAMES,
         min_face_confidence=MIN_FACE_CONFIDENCE_FOR_RECOGNITION,
@@ -183,6 +192,8 @@ def create_app():
         event_logger,
     )
 
+    alert_service = AlertService(event_logger)
+
     frame_processor = FrameProcessorService(
         camera_service,
         detector_service,
@@ -195,6 +206,8 @@ def create_app():
         identity_state_service=identity_state_service,
         active_liveness_service=active_liveness_service,
         event_logger=event_logger,
+        landmark_estimator=landmark_estimator if FACE_ALIGNMENT_ENABLED else None,
+        alert_service=alert_service,
     )
 
     register_routes(
@@ -204,6 +217,7 @@ def create_app():
         identity_state_service,
         event_logger=event_logger,
         device_registry=device_registry,
+        alert_service=alert_service,
     )
 
     return app, camera_service, detector_service, frame_processor, event_logger

@@ -326,6 +326,30 @@ class AttendanceService:
         ).fetchone()
         return row is not None
 
+    def accept_device_request(self, device_request):
+        """Replay check for a device request that stores nothing else.
+
+        Raises ReplayError on boot id / sequence replay.
+        """
+        connection = self.connect()
+        connection.isolation_level = None  # explicit transaction control
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            self._check_boot_and_sequence(
+                connection,
+                device_request.device_id,
+                device_request.boot_id,
+                device_request.sequence,
+                datetime.now().isoformat(timespec="seconds"),
+            )
+            connection.execute("COMMIT")
+        except Exception:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+        finally:
+            connection.close()
+
     def process_fingerprint_event(self, device_request, event, decide):
         """Atomic replay check + idempotency + 2FA decision + insert.
 
